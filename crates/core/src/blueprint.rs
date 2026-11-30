@@ -1,0 +1,196 @@
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Blueprint {
+    Webhook,
+    Github,
+}
+
+impl Blueprint {
+    pub fn setup_hint(self) -> &'static str {
+        match self {
+            Self::Webhook => {
+                "POST JSON with X-Signature-256: sha256=<hex HMAC-SHA256 of the exact body bytes using the returned secret>. Optionally supply X-Idempotency-Key."
+            }
+            Self::Github => {
+                "Register the URL in GitHub Settings > Webhooks with content type application/json, the returned secret and the selected event types."
+            }
+        }
+    }
+
+    pub(crate) fn summary(self, event: Option<&str>, payload: &Value) -> Option<Value> {
+        if self != Self::Github {
+            return None;
+        }
+        let field = |path| {
+            payload
+                .pointer(path)
+                .and_then(Value::as_str)
+                .filter(|v| v.len() <= 256)
+        };
+        Some(json!({
+            "event":event, "repository":field("/repository/full_name"), "action":field("/action"),
+            "branch":field("/check_suite/head_branch"), "commit":field("/check_suite/head_sha"),
+            "conclusion":field("/check_suite/conclusion")
+        }))
+    }
+}
+
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Params {
+    /// GitHub event names, for example ["check_suite"]. Leave empty for webhook.
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Wake {
+    #[default]
+    Manual,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListenRequest {
+    pub blueprint: Blueprint,
+    #[serde(default)]
+    pub params: Params,
+    /// GitHub named fields or simple $.field.path equality for generic webhooks.
+    pub filter: Option<BTreeMap<String, Value>>,
+    /// Original task instruction. Stored, not executed.
+    pub on_event: String,
+    /// Only manual retrieval is implemented. No Copilot process is launched.
+    #[serde(default)]
+    pub wake: Wake,
+    /// Must be empty until unattended tool policies are implemented.
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Duration such as 15m, 2h, or 7d. Default 1h; range 1m through 7d.
+    pub ttl: Option<String>,
+    /// Number of matching deliveries to accept. Default 1, maximum 100.
+    pub max_events: Option<u16>,
+}
+
+impl ListenRequest {
+    pub(crate) fn validate(&self) -> Result<u32> {
+        if self.on_event.trim().is_empty() || self.on_event.len() > 4096 {
+            return Err(Error::Invalid("on_event must contain 1 to 4096 bytes"));
+        }
+        if !self.allowed_tools.is_empty() {
+            return Err(Error::Invalid("manual listeners cannot grant tools"));
+        }
+        if !(1..=100).contains(&self.max_events.unwrap_or(1)) {
+            return Err(Error::Invalid("max_events must be between 1 and 100"));
+        }
+        let events = &self.params.events;
+        let valid_events = match self.blueprint {
+            Blueprint::Webhook => events.is_empty(),
+            Blueprint::Github => {
+                (1..=16).contains(&events.len()) && events.iter().all(|e| valid_name(e))
+            }
+        };
+        if !valid_events {
+            return Err(Error::Invalid(
+                "github requires 1 to 16 event names; webhook takes no events",
+            ));
+        }
+        if let Some(filter) = &self.filter
+            && (filter.len() > 16
+                || filter.iter().any(|(k, v)| {
+                    k.len() > 128
+                        || v.to_string().len() > 1024
+                        || match self.blueprint {
+                            Blueprint::Webhook => {
+                                !k.strip_prefix("$.")
+                                    .is_some_and(|p| p.split('.').all(valid_name))
+                                    || v.is_array()
+                                    || v.is_object()
+                            }
+                            Blueprint::Github => {
+                                !matches!(
+                                    k.as_str(),
+                                    "event" | "action" | "repository" | "branch" | "conclusion"
+                                ) || !v.is_string()
+                            }
+                        }
+                }))
+        {
+            return Err(Error::Invalid(
+                "unsupported filter field, path, size, or value type",
+            ));
+        }
+        if self.blueprint == Blueprint::Github
+            && let Some(filter) = &self.filter
+        {
+            let event = filter.get("event").and_then(Value::as_str);
+            if event.is_some_and(|e| !events.iter().any(|name| name == e)) {
+                return Err(Error::Invalid(
+                    "event filter must match a requested GitHub event",
+                ));
+            }
+            if (filter.contains_key("branch") || filter.contains_key("conclusion"))
+                && (!events.iter().any(|e| e == "check_suite")
+                    || event.is_some_and(|e| e != "check_suite"))
+            {
+                return Err(Error::Invalid(
+                    "branch and conclusion filters currently require check_suite",
+                ));
+            }
+        }
+        let ttl = self.ttl.as_deref().unwrap_or("1h");
+        let (digits, scale) = [("m", 60), ("h", 3600), ("d", 86400)]
+            .into_iter()
+            .find_map(|(unit, scale)| ttl.strip_suffix(unit).map(|d| (d, scale)))
+            .ok_or(Error::Invalid("ttl needs a duration ending in m, h, or d"))?;
+        digits
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_mul(scale))
+            .filter(|s| (60..=604800).contains(s))
+            .ok_or(Error::Invalid("ttl must be between 1m and 7d"))
+    }
+
+    pub(crate) fn matches(&self, event: Option<&str>, payload: &Value) -> bool {
+        if self.blueprint == Blueprint::Github
+            && !self.params.events.iter().any(|e| Some(e.as_str()) == event)
+        {
+            return false;
+        }
+        self.filter
+            .iter()
+            .flatten()
+            .all(|(k, expected)| match self.blueprint {
+                Blueprint::Webhook => {
+                    k.strip_prefix("$.")
+                        .and_then(|p| p.split('.').try_fold(payload, |v, field| v.get(field)))
+                        == Some(expected)
+                }
+                Blueprint::Github => {
+                    let path = match k.as_str() {
+                        "event" => return event == expected.as_str(),
+                        "action" => "/action",
+                        "repository" => "/repository/full_name",
+                        "branch" if event == Some("check_suite") => "/check_suite/head_branch",
+                        "conclusion" if event == Some("check_suite") => "/check_suite/conclusion",
+                        _ => return false,
+                    };
+                    payload.pointer(path) == Some(expected)
+                }
+            })
+    }
+}
+
+fn valid_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}

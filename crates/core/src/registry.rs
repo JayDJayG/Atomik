@@ -1,0 +1,309 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, crypto};
+
+#[derive(Clone)]
+pub struct Registry {
+    path: PathBuf,
+    key: MasterKey,
+}
+
+#[derive(Serialize)]
+pub struct Created {
+    pub listener_id: String,
+    pub secret: String,
+    pub url: String,
+    pub expires_at: String,
+    pub wake: &'static str,
+    pub setup_hint: &'static str,
+}
+
+#[derive(Default)]
+pub struct DeliveryHeaders<'a> {
+    pub signature: Option<&'a str>,
+    pub github_signature: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
+    pub github_delivery: Option<&'a str>,
+    pub github_event: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum Delivery {
+    Accepted { event_id: String },
+    Duplicate { event_id: String },
+    Skipped,
+}
+
+fn stored_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
+    serde_json::from_str(s).map_err(|_| Error::Corrupt)
+}
+
+fn audit(db: &Connection, listener: &str, action: &str, event: Option<&str>) -> Result<()> {
+    db.execute(
+        "INSERT INTO audit(listener_id,action,event_id) VALUES (?1,?2,?3)",
+        params![listener, action, event],
+    )?;
+    Ok(())
+}
+
+impl Registry {
+    pub fn open(path: impl AsRef<Path>, key: MasterKey) -> Result<Self> {
+        let registry = Self {
+            path: path.as_ref().to_owned(),
+            key,
+        };
+        let mut db = registry.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => {
+                let occupied: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if occupied {
+                    return Err(Error::Invalid(
+                        "INBOX_DB_PATH is not an empty or Atomik database",
+                    ));
+                }
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.execute(
+                    "INSERT INTO registry_key VALUES (?1)",
+                    [registry.key.registry_tag().as_slice()],
+                )?;
+            }
+            1 => {
+                let tag: Vec<u8> =
+                    tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
+                if tag.as_slice() != registry.key.registry_tag() {
+                    return Err(Error::Invalid(
+                        "INBOX_MASTER_KEY does not match this registry",
+                    ));
+                }
+            }
+            _ => return Err(Error::Invalid("unsupported registry schema version")),
+        }
+        tx.commit()?;
+        db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        Ok(registry)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let db = Connection::open(&self.path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(db)
+    }
+
+    pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
+        let ttl = request.validate()?;
+        let id = crypto::new_id("lsn")?;
+        let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        let expires_at = tx.query_row(
+            "INSERT INTO listeners(id,spec,expires_at,max_events) VALUES (?1,?2,unixepoch()+?3,?4)
+             RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch')",
+            params![id, spec, ttl, request.max_events.unwrap_or(1)],
+            |r| r.get(0),
+        )?;
+        audit(&tx, &id, "listener.created", None)?;
+        tx.commit()?;
+        Ok(Created {
+            secret: self.key.signing_secret(&id),
+            url: format!("{origin}/l/{id}"),
+            listener_id: id,
+            expires_at,
+            wake: "manual",
+            setup_hint: request.blueprint.setup_hint(),
+        })
+    }
+
+    pub fn expire(&self) -> Result<usize> {
+        Ok(self.connect()?.execute("UPDATE listeners SET status='expired' WHERE status='active' AND expires_at<=unixepoch()", [])?)
+    }
+
+    pub fn list(&self, all: bool) -> Result<Value> {
+        self.expire()?;
+        let db = self.connect()?;
+        let mut stmt = db.prepare(
+            "SELECT id,json_extract(spec,'$.blueprint'),status,event_count,max_events,
+             strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch') FROM listeners
+             WHERE ?1 OR status='active' ORDER BY rowid DESC LIMIT 101",
+        )?;
+        let mut items = stmt
+            .query_map([all], |r| {
+                Ok(json!({
+                    "listener_id": r.get::<_,String>(0)?, "blueprint": r.get::<_,String>(1)?,
+                    "status": r.get::<_,String>(2)?, "event_count": r.get::<_,u16>(3)?,
+                    "max_events": r.get::<_,u16>(4)?, "expires_at": r.get::<_,String>(5)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = items.len() > 100;
+        items.truncate(100);
+        Ok(json!({"listeners": items, "truncated": truncated}))
+    }
+
+    pub fn get(&self, id: &str) -> Result<Value> {
+        self.expire()?;
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        let (spec, status, count, max, expires): (String, String, u16, u16, String) = tx.query_row(
+            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch') FROM listeners WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).optional()?.ok_or(Error::NotFound)?;
+        let mut stmt = tx.prepare(
+            "SELECT e.id,strftime('%Y-%m-%dT%H:%M:%SZ',e.received_at,'unixepoch'),j.status,
+             CASE WHEN length(CAST(e.payload AS BLOB))<=4096 THEN e.payload END, e.summary FROM events e
+             JOIN jobs j ON j.event_id=e.id WHERE e.listener_id=?1 ORDER BY e.rowid DESC LIMIT 10",
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (event_id, received_at, dispatch_status, payload, summary) = row?;
+            events.push(json!({"event_id":event_id, "received_at":received_at, "dispatch_status":dispatch_status,
+                "untrusted_summary":summary.as_deref().map(stored_json::<Value>).transpose()?,
+                "payload_omitted":payload.is_none(), "untrusted_payload":payload.as_deref().map(stored_json::<Value>).transpose()?}));
+        }
+        Ok(
+            json!({"listener_id":id, "configuration":stored_json::<Value>(&spec)?, "status":status,
+            "event_count":count, "max_events":max, "expires_at":expires, "events":events}),
+        )
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<Value> {
+        let db = self.connect()?;
+        let status: String = db.query_row(
+            "UPDATE listeners SET status=CASE WHEN status!='active' THEN status
+             WHEN expires_at<=unixepoch() THEN 'expired' ELSE 'cancelled' END WHERE id=?1 RETURNING status",
+            [id], |r| r.get(0),
+        ).optional()?.ok_or(Error::NotFound)?;
+        Ok(json!({"listener_id":id, "status":status}))
+    }
+
+    pub fn logs(&self, id: &str) -> Result<Value> {
+        let db = self.connect()?;
+        let mut stmt = db.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%SZ',at,'unixepoch'),action,event_id FROM audit WHERE listener_id=?1 ORDER BY rowid DESC LIMIT 100")?;
+        let items = stmt.query_map([id], |r| Ok(json!({
+            "at": r.get::<_,String>(0)?, "action": r.get::<_,String>(1)?, "event_id": r.get::<_,Option<String>>(2)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if items.is_empty() {
+            return Err(Error::NotFound);
+        }
+        Ok(json!(items))
+    }
+
+    pub fn deliver(&self, id: &str, h: DeliveryHeaders<'_>, body: &[u8]) -> Result<Delivery> {
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge);
+        }
+        let mut db = self.connect()?;
+        // The writer lock covers deduplication, available capacity, the job, and its audit trail.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (spec, status, expired): (String, String, bool) = tx
+            .query_row(
+                "SELECT spec,status,expires_at<=unixepoch() FROM listeners WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let request: ListenRequest = stored_json(&spec)?;
+        if expired && status == "active" {
+            tx.execute("UPDATE listeners SET status='expired' WHERE id=?1", [id])?;
+        }
+        let counted = tx.execute(
+            "UPDATE listeners SET rate_count=CASE WHEN rate_window=unixepoch()/60 THEN rate_count+1 ELSE 1 END,
+             rate_window=unixepoch()/60 WHERE id=?1 AND (rate_window!=unixepoch()/60 OR rate_count<30)", [id],
+        )?;
+        if counted == 0 {
+            tx.commit()?;
+            return Err(Error::RateLimited);
+        }
+        audit(&tx, id, "event.received", None)?;
+        let github = request.blueprint == Blueprint::Github;
+        let signature = if github {
+            h.github_signature
+        } else {
+            h.signature
+        };
+        if !crypto::verify(&self.key.signing_secret(id), signature, body) {
+            audit(&tx, id, "event.rejected", None)?;
+            tx.commit()?;
+            return Err(Error::Unauthorized);
+        }
+        let key = if github {
+            h.github_delivery
+        } else {
+            h.idempotency_key
+        };
+        if key.is_some_and(|k| k.trim().is_empty() || k.len() > 200)
+            || github
+                && (key.is_none() || h.github_event.is_none_or(|s| s.is_empty() || s.len() > 64))
+        {
+            audit(&tx, id, "event.rejected", None)?;
+            tx.commit()?;
+            return Err(Error::Invalid("invalid or missing delivery headers"));
+        }
+        if let Some(key) = key
+            && let Some(event_id) = tx
+                .query_row(
+                    "SELECT id FROM events WHERE listener_id=?1 AND delivery_key=?2",
+                    params![id, key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        {
+            tx.commit()?;
+            return Ok(Delivery::Duplicate { event_id });
+        }
+        if status != "active" || expired {
+            tx.commit()?;
+            return Err(Error::Gone);
+        }
+        let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+            audit(&tx, id, "event.rejected", None)?;
+            tx.commit()?;
+            return Err(Error::Invalid("expected a signed JSON payload"));
+        };
+        if !request.matches(h.github_event, &payload) {
+            audit(&tx, id, "event.skipped", None)?;
+            tx.commit()?;
+            return Ok(Delivery::Skipped);
+        }
+        let event_id = crypto::new_id("evt")?;
+        let summary = request
+            .blueprint
+            .summary(h.github_event, &payload)
+            .map(|s| s.to_string());
+        tx.execute("INSERT INTO events(id,listener_id,delivery_key,payload,summary) VALUES (?1,?2,?3,?4,?5)",
+            params![event_id,id,key,payload.to_string(),summary])?;
+        tx.execute(
+            "INSERT INTO jobs(event_id,status) VALUES (?1,'held')",
+            [&event_id],
+        )?;
+        audit(&tx, id, "event.matched", Some(&event_id))?;
+        tx.execute("UPDATE listeners SET event_count=event_count+1,
+            status=CASE WHEN event_count+1>=max_events THEN 'expired' ELSE 'active' END WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(Delivery::Accepted { event_id })
+    }
+}
