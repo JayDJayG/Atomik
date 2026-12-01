@@ -228,3 +228,68 @@ fn unsupported_grants_and_wakes_are_not_silently_downgraded() {
         2
     );
 }
+
+#[test]
+fn only_operator_bound_webhooks_produce_worker_records() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let db = open(&path, &generate_key().unwrap());
+    let origin = "http://localhost";
+    let source = || serde_json::from_value(json!({"blueprint":"webhook"})).unwrap();
+    assert!(matches!(
+        db.listen_for("recorder", source(), origin),
+        Err(Error::Invalid(_))
+    ));
+    let token = db.add_consumer("recorder").unwrap();
+    assert!(
+        serde_json::from_value::<ListenRequest>(json!({
+            "blueprint":"webhook", "on_event":"Inspect", "consumer":"recorder"
+        }))
+        .is_err()
+    );
+    let listener = db.listen_for("recorder", source(), origin).unwrap();
+
+    // An already-running v1 gateway would try to create a held job here.
+    let mut legacy = Connection::open(path).unwrap();
+    let tx = legacy.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO events(id,listener_id,payload) VALUES ('old-write',?1,'{}')",
+        [&listener.listener_id],
+    )
+    .unwrap();
+    assert!(
+        tx.execute(
+            "INSERT INTO jobs(event_id,status) VALUES ('old-write','held')",
+            []
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
+
+    let body = br#"{"private":"not for the worker"}"#;
+    let delivery = db
+        .deliver(
+            &listener.listener_id,
+            DeliveryHeaders {
+                signature: Some(&sign(&listener.secret, body)),
+                ..Default::default()
+            },
+            body,
+        )
+        .unwrap();
+    let Delivery::Accepted { event_id } = delivery else {
+        panic!("expected verified match")
+    };
+    let claim = db
+        .authorize_worker(&token)
+        .unwrap()
+        .try_claim(30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.event_id, event_id);
+    assert_eq!(
+        serde_json::to_value(claim.record.data).unwrap(),
+        json!({"type":"webhook"})
+    );
+    assert!(claim.record.delivery_id.is_none());
+}

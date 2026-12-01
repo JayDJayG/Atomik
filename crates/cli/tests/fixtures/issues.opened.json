@@ -1,0 +1,11 @@
+{
+  "action": "opened",
+  "repository": { "id": 8123, "full_name": "example/widget" },
+  "installation": { "id": 921 },
+  "issue": {
+    "number": 17,
+    "updated_at": "2026-11-30T12:15:00Z",
+    "labels": [{ "name": "needs-review" }, { "name": "bug" }],
+    "body": "PRIVATE_TEST_BODY"
+  }
+}

@@ -1,5 +1,6 @@
 mod gateway;
 mod mcp;
+mod worker;
 
 use std::{env, path::PathBuf};
 
@@ -34,6 +35,24 @@ enum Command {
     Logs { listener_id: String },
     /// Stop accepting new events for a listener.
     Cancel { listener_id: String },
+    /// Operator-only provisioning and local application delivery.
+    Worker {
+        #[command(subcommand)]
+        command: WorkerCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCommand {
+    /// Register a named consumer and print its credential once.
+    Add { name: String },
+    /// Bind a NEW listener; read its source specification as JSON from stdin.
+    Listen { name: String },
+    /// Serve only the private claim/ack API, on a separate loopback port.
+    Serve {
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+    },
 }
 
 fn public_origin() -> Result<String> {
@@ -87,6 +106,17 @@ async fn main() -> Result<()> {
         Command::Show { listener_id } => registry.get(&listener_id)?,
         Command::Logs { listener_id } => registry.logs(&listener_id)?,
         Command::Cancel { listener_id } => registry.cancel(&listener_id)?,
+        Command::Worker { command } => match command {
+            WorkerCommand::Add { name } => {
+                serde_json::json!({"consumer":name, "token":registry.add_consumer(&name)?})
+            }
+            WorkerCommand::Listen { name } => {
+                let spec = serde_json::from_reader(std::io::stdin().lock())
+                    .context("reading worker subscription JSON")?;
+                serde_json::to_value(registry.listen_for(&name, spec, &public_origin()?)?)?
+            }
+            WorkerCommand::Serve { port } => return worker::serve(registry, port).await,
+        },
         Command::Keygen => unreachable!(),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);

@@ -1,0 +1,20 @@
+[package]
+name = "atomik-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["client"]
+client = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper-util", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+bytes = { version = "1", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["time"], optional = true }

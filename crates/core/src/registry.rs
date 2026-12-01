@@ -7,7 +7,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, crypto};
+use crate::{
+    Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription, crypto,
+    record,
+};
 
 #[derive(Clone)]
 pub struct Registry {
@@ -22,7 +25,24 @@ pub struct Created {
     pub url: String,
     pub expires_at: String,
     pub wake: &'static str,
+    pub delivery: DeliveryTarget,
     pub setup_hint: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum DeliveryTarget {
+    Manual,
+    Worker { consumer: String },
+}
+
+impl From<Option<String>> for DeliveryTarget {
+    fn from(consumer: Option<String>) -> Self {
+        match consumer {
+            Some(consumer) => Self::Worker { consumer },
+            None => Self::Manual,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,7 +66,12 @@ fn stored_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|_| Error::Corrupt)
 }
 
-fn audit(db: &Connection, listener: &str, action: &str, event: Option<&str>) -> Result<()> {
+pub(crate) fn audit(
+    db: &Connection,
+    listener: &str,
+    action: &str,
+    event: Option<&str>,
+) -> Result<()> {
     db.execute(
         "INSERT INTO audit(listener_id,action,event_id) VALUES (?1,?2,?3)",
         params![listener, action, event],
@@ -81,7 +106,7 @@ impl Registry {
                     [registry.key.registry_tag().as_slice()],
                 )?;
             }
-            1 => {
+            1 | 2 => {
                 let tag: Vec<u8> =
                     tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
                 if tag.as_slice() != registry.key.registry_tag() {
@@ -92,12 +117,15 @@ impl Registry {
             }
             _ => return Err(Error::Invalid("unsupported registry schema version")),
         }
+        if version < 2 {
+            tx.execute_batch(include_str!("worker_v2.sql"))?;
+        }
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         Ok(registry)
     }
 
-    fn connect(&self) -> Result<Connection> {
+    pub(crate) fn connect(&self) -> Result<Connection> {
         let db = Connection::open(&self.path)?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -105,15 +133,45 @@ impl Registry {
     }
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
-        let ttl = request.validate()?;
+        request.validate_manual()?;
+        self.register(request, origin, None)
+    }
+
+    pub fn listen_for(
+        &self,
+        consumer: &str,
+        source: WorkerSubscription,
+        origin: &str,
+    ) -> Result<Created> {
+        self.register(source.into(), origin, Some(consumer))
+    }
+
+    fn register(
+        &self,
+        request: ListenRequest,
+        origin: &str,
+        consumer: Option<&str>,
+    ) -> Result<Created> {
+        let ttl = request.validate_source()?;
         let id = crypto::new_id("lsn")?;
         let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
         let mut db = self.connect()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(name) = consumer
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM consumers WHERE name=?1)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::Invalid(
+                "register the named consumer before binding a listener",
+            ));
+        }
         let expires_at = tx.query_row(
-            "INSERT INTO listeners(id,spec,expires_at,max_events) VALUES (?1,?2,unixepoch()+?3,?4)
+            "INSERT INTO listeners(id,spec,expires_at,max_events,consumer) VALUES (?1,?2,unixepoch()+?3,?4,?5)
              RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch')",
-            params![id, spec, ttl, request.max_events.unwrap_or(1)],
+            params![id, spec, ttl, request.max_events.unwrap_or(1), consumer],
             |r| r.get(0),
         )?;
         audit(&tx, &id, "listener.created", None)?;
@@ -124,6 +182,7 @@ impl Registry {
             listener_id: id,
             expires_at,
             wake: "manual",
+            delivery: consumer.map(str::to_owned).into(),
             setup_hint: request.blueprint.setup_hint(),
         })
     }
@@ -137,7 +196,7 @@ impl Registry {
         let db = self.connect()?;
         let mut stmt = db.prepare(
             "SELECT id,json_extract(spec,'$.blueprint'),status,event_count,max_events,
-             strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch') FROM listeners
+             strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners
              WHERE ?1 OR status='active' ORDER BY rowid DESC LIMIT 101",
         )?;
         let mut items = stmt
@@ -146,6 +205,7 @@ impl Registry {
                     "listener_id": r.get::<_,String>(0)?, "blueprint": r.get::<_,String>(1)?,
                     "status": r.get::<_,String>(2)?, "event_count": r.get::<_,u16>(3)?,
                     "max_events": r.get::<_,u16>(4)?, "expires_at": r.get::<_,String>(5)?,
+                    "delivery": DeliveryTarget::from(r.get::<_,Option<String>>(6)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -158,9 +218,9 @@ impl Registry {
         self.expire()?;
         let mut db = self.connect()?;
         let tx = db.transaction()?;
-        let (spec, status, count, max, expires): (String, String, u16, u16, String) = tx.query_row(
-            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch') FROM listeners WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        let (spec, status, count, max, expires, consumer): (String, String, u16, u16, String, Option<String>) = tx.query_row(
+            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
         ).optional()?.ok_or(Error::NotFound)?;
         let mut stmt = tx.prepare(
             "SELECT e.id,strftime('%Y-%m-%dT%H:%M:%SZ',e.received_at,'unixepoch'),j.status,
@@ -185,7 +245,7 @@ impl Registry {
         }
         Ok(
             json!({"listener_id":id, "configuration":stored_json::<Value>(&spec)?, "status":status,
-            "event_count":count, "max_events":max, "expires_at":expires, "events":events}),
+            "event_count":count, "max_events":max, "expires_at":expires, "events":events,"delivery":DeliveryTarget::from(consumer)}),
         )
     }
 
@@ -218,11 +278,11 @@ impl Registry {
         let mut db = self.connect()?;
         // The writer lock covers deduplication, available capacity, the job, and its audit trail.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (spec, status, expired): (String, String, bool) = tx
+        let (spec, status, expired, consumer): (String, String, bool, Option<String>) = tx
             .query_row(
-                "SELECT spec,status,expires_at<=unixepoch() FROM listeners WHERE id=?1",
+                "SELECT spec,status,expires_at<=unixepoch(),consumer FROM listeners WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or(Error::NotFound)?;
@@ -294,16 +354,106 @@ impl Registry {
             .blueprint
             .summary(h.github_event, &payload)
             .map(|s| s.to_string());
-        tx.execute("INSERT INTO events(id,listener_id,delivery_key,payload,summary) VALUES (?1,?2,?3,?4,?5)",
-            params![event_id,id,key,payload.to_string(),summary])?;
-        tx.execute(
-            "INSERT INTO jobs(event_id,status) VALUES (?1,'held')",
-            [&event_id],
-        )?;
+        let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)
+            VALUES (?1,?2,?3,?4,?5) RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',received_at,'unixepoch')",
+            params![event_id,id,key,payload.to_string(),summary], |r| r.get::<_,String>(0))?;
+        if let Some(owner) = consumer {
+            let record = record::project(
+                request.blueprint,
+                h.github_event,
+                &payload,
+                &event_id,
+                id,
+                key,
+                received_at,
+            );
+            tx.execute(
+                "INSERT INTO jobs(event_id,consumer,status,record) VALUES (?1,?2,'pending',?3)",
+                params![
+                    event_id,
+                    owner,
+                    serde_json::to_string(&record).map_err(|_| Error::Corrupt)?
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO jobs(event_id,status) VALUES (?1,'held')",
+                [&event_id],
+            )?;
+        }
         audit(&tx, id, "event.matched", Some(&event_id))?;
         tx.execute("UPDATE listeners SET event_count=event_count+1,
             status=CASE WHEN event_count+1>=max_events THEN 'expired' ELSE 'active' END WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(Delivery::Accepted { event_id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    #[test]
+    fn migration_keeps_past_and_future_matches_on_v1_listeners_manual() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        let key = MasterKey::from_hex(&crate::generate_key()?)?;
+        let old_id = "lsn_before_upgrade";
+        let v1 = Connection::open(&path)?;
+        v1.execute_batch(include_str!("schema.sql"))?;
+        v1.execute(
+            "INSERT INTO registry_key VALUES (?1)",
+            [key.registry_tag().as_slice()],
+        )?;
+        v1.execute(
+            "INSERT INTO listeners(id,spec,expires_at,max_events,event_count)
+             VALUES (?1,?2,unixepoch()+3600,2,1)",
+            (
+                old_id,
+                r#"{"blueprint":"webhook","on_event":"Inspect later","max_events":2}"#,
+            ),
+        )?;
+        v1.execute(
+            "INSERT INTO events(id,listener_id,payload) VALUES ('old-event',?1,'{}')",
+            [old_id],
+        )?;
+        v1.execute(
+            "INSERT INTO jobs(event_id,status) VALUES ('old-event','held')",
+            [],
+        )?;
+        drop(v1);
+
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(key.signing_secret(old_id).as_bytes()).unwrap();
+        mac.update(b"{}");
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let registry = Registry::open(&path, key)?;
+        let token = registry.add_consumer("application")?;
+        assert!(matches!(
+            registry.deliver(
+                old_id,
+                DeliveryHeaders {
+                    signature: Some(&signature),
+                    ..Default::default()
+                },
+                b"{}"
+            )?,
+            Delivery::Accepted { .. }
+        ));
+        let old = registry.get(old_id)?;
+        assert_eq!(old["delivery"]["mode"], "manual");
+        let events = old["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["event_id"], "old-event");
+        assert!(events.iter().all(|e| e["dispatch_status"] == "held"));
+        let worker = registry.authorize_worker(&token)?;
+        assert!(worker.try_claim(60)?.is_none());
+        assert!(matches!(
+            worker.acknowledge("old-event", "anything"),
+            Err(Error::InvalidClaim)
+        ));
+        Ok(())
     }
 }

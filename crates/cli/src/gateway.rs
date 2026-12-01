@@ -6,22 +6,38 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
-fn failure(error: Error) -> Response {
+pub(crate) type ApiError = (StatusCode, Json<Value>);
+
+pub(crate) fn failure(error: Error) -> ApiError {
     let status = match error {
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Gone => StatusCode::GONE,
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
-        Error::Unauthorized => StatusCode::UNAUTHORIZED,
+        Error::Unauthorized | Error::WorkerUnauthorized => StatusCode::UNAUTHORIZED,
+        Error::InvalidClaim => StatusCode::CONFLICT,
         Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         Error::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         Error::Database(_) | Error::Random | Error::Corrupt => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({"error":error.to_string()}))).into_response()
+    (status, Json(json!({"error":error.to_string()})))
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> atomik_core::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"registry task failed"})),
+            )
+        })?
+        .map_err(failure)
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> atomik_core::Result<Option<&'a str>> {
@@ -43,8 +59,8 @@ async fn deliver(
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let operation = tokio::task::spawn_blocking(move || {
+) -> Result<(StatusCode, Json<Delivery>), ApiError> {
+    let receipt = blocking(move || {
         let fields = DeliveryHeaders {
             signature: header(&headers, "x-signature-256")?,
             github_signature: header(&headers, "x-hub-signature-256")?,
@@ -54,19 +70,13 @@ async fn deliver(
         };
         db.deliver(&id, fields, &body)
     })
-    .await;
-    match operation {
-        Ok(Ok(receipt)) => {
-            let code = if matches!(receipt, Delivery::Accepted { .. }) {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            (code, Json(receipt)).into_response()
-        }
-        Ok(Err(e)) => failure(e),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    .await?;
+    let code = if matches!(receipt, Delivery::Accepted { .. }) {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((code, Json(receipt)))
 }
 
 pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {

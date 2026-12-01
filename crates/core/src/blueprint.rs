@@ -80,14 +80,45 @@ pub struct ListenRequest {
     pub max_events: Option<u16>,
 }
 
+/// Operator-bound listeners describe a source, never an executable or a tool grant.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSubscription {
+    pub blueprint: Blueprint,
+    #[serde(default)]
+    pub params: Params,
+    pub filter: Option<BTreeMap<String, Value>>,
+    pub ttl: Option<String>,
+    pub max_events: Option<u16>,
+}
+
+impl From<WorkerSubscription> for ListenRequest {
+    fn from(s: WorkerSubscription) -> Self {
+        Self {
+            blueprint: s.blueprint,
+            params: s.params,
+            filter: s.filter,
+            ttl: s.ttl,
+            max_events: s.max_events,
+            on_event: String::new(),
+            wake: Wake::Manual,
+            allowed_tools: vec![],
+        }
+    }
+}
+
 impl ListenRequest {
-    pub(crate) fn validate(&self) -> Result<u32> {
+    pub(crate) fn validate_manual(&self) -> Result<()> {
         if self.on_event.trim().is_empty() || self.on_event.len() > 4096 {
             return Err(Error::Invalid("on_event must contain 1 to 4096 bytes"));
         }
         if !self.allowed_tools.is_empty() {
             return Err(Error::Invalid("manual listeners cannot grant tools"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_source(&self) -> Result<u32> {
         if !(1..=100).contains(&self.max_events.unwrap_or(1)) {
             return Err(Error::Invalid("max_events must be between 1 and 100"));
         }
