@@ -1,5 +1,6 @@
 //! Application-facing, at-least-once delivery of verified events. All source data is untrusted.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[cfg(feature = "client")]
 mod client;
@@ -38,6 +39,20 @@ pub enum EventData {
         issue_updated_at: Option<String>,
         label_names: Vec<String>,
     },
+    Blueprint {
+        blueprint: String,
+        event: String,
+        fields: BTreeMap<String, FieldValue>,
+    },
+}
+
+/// Operator-allowlisted values only; no nested payloads, headers or instructions.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FieldValue {
+    String(String),
+    Integer(i64),
+    Boolean(bool),
 }
 
 // Credentials must not appear in debug output.
@@ -60,4 +75,65 @@ pub struct ClaimRequest {
 pub struct AckRequest {
     pub event_id: String,
     pub claim_token: String,
+}
+
+/// Publish only to a version explicitly granted to this identity. Reuse the
+/// same key and values after a lost response; changing either is a conflict.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRequest {
+    pub destination: String,
+    pub idempotency_key: String,
+    #[serde(deserialize_with = "publish_fields")]
+    pub fields: BTreeMap<String, FieldValue>,
+}
+
+fn publish_fields<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, FieldValue>, D::Error> {
+    use serde::de::{Error as _, MapAccess, Visitor};
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = BTreeMap<String, FieldValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most 16 distinct fields")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) = a.next_entry()? {
+                if fields.len() >= 16 || fields.insert(key, value).is_some() {
+                    return Err(A::Error::custom("too many or duplicate fields"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+    d.deserialize_map(Fields)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyRequest {
+    pub claim: AckRequest,
+    pub message: PublishRequest,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PublishReceipt {
+    pub message_id: String,
+    pub destination: String,
+    pub state: OutboxState,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
+    pub last_result: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OutboxState {
+    Queued,
+    Sending,
+    Delivered,
+    Failed,
+    Cancelled,
 }

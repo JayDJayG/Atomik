@@ -1,13 +1,16 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use atomik_core::{Error, Registry};
-use atomik_worker::{AckRequest, ClaimRequest, MAX_LEASE_SECONDS, MAX_WAIT_MS};
+use atomik_worker::{
+    AckRequest, ClaimRequest, MAX_LEASE_SECONDS, MAX_WAIT_MS, PublishReceipt, PublishRequest,
+    ReplyRequest,
+};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use tokio::time::{Instant, sleep_until};
 
@@ -67,12 +70,53 @@ async fn ack(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn publish(
+    State(db): State<Registry>,
+    headers: HeaderMap,
+    Json(body): Json<PublishRequest>,
+) -> Result<(StatusCode, Json<PublishReceipt>), ApiError> {
+    let token = credential(&headers).map_err(failure)?;
+    let r = blocking(move || db.authorize_worker(&token)?.publish(&body)).await?;
+    Ok((StatusCode::ACCEPTED, Json(r)))
+}
+
+async fn reply(
+    State(db): State<Registry>,
+    headers: HeaderMap,
+    Json(body): Json<ReplyRequest>,
+) -> Result<(StatusCode, Json<PublishReceipt>), ApiError> {
+    let token = credential(&headers).map_err(failure)?;
+    let r = blocking(move || {
+        db.authorize_worker(&token)?
+            .acknowledge_and_publish(&body.claim, &body.message)
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(r)))
+}
+
+async fn receipt(
+    State(db): State<Registry>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let token = credential(&headers).map_err(failure)?;
+    let r = blocking(move || db.authorize_worker(&token)?.outbox_receipt(&id)).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response())
+}
+
 pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
     let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let app = Router::new()
         .route("/v1/claims", post(claim))
         .route("/v1/acks", post(ack))
         .layer(DefaultBodyLimit::max(2048))
+        .merge(
+            Router::new()
+                .route("/v1/outbox/messages", post(publish))
+                .route("/v1/outbox/replies", post(reply))
+                .route("/v1/outbox/messages/{id}", get(receipt))
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .with_state(registry);
     eprintln!(
         "Atomik worker service listening on http://{}",

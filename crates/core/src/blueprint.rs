@@ -4,17 +4,43 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Error, Result};
+use crate::{Error, Result, manifest};
 
-#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
 pub enum Blueprint {
     Webhook,
     Github,
+    Installed(String),
+}
+
+impl TryFrom<String> for Blueprint {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        match s.as_str() {
+            "github" => Ok(Self::Github),
+            "webhook" => Ok(Self::Webhook),
+            _ if manifest::valid_reference(&s) => Ok(Self::Installed(s)),
+            _ => Err(Error::Invalid(
+                "expected github, webhook or an installed name@version",
+            )),
+        }
+    }
+}
+
+impl From<Blueprint> for String {
+    fn from(b: Blueprint) -> Self {
+        match b {
+            Blueprint::Webhook => "webhook".into(),
+            Blueprint::Github => "github".into(),
+            Blueprint::Installed(reference) => reference,
+        }
+    }
 }
 
 impl Blueprint {
-    pub fn setup_hint(self) -> &'static str {
+    pub fn setup_hint(&self) -> &'static str {
         match self {
             Self::Webhook => {
                 "POST JSON with X-Signature-256: sha256=<hex HMAC-SHA256 of the exact body bytes using the returned secret>. Optionally supply X-Idempotency-Key."
@@ -22,11 +48,14 @@ impl Blueprint {
             Self::Github => {
                 "Register the URL in GitHub Settings > Webhooks with content type application/json, the returned secret and the selected event types."
             }
+            Self::Installed(_) => {
+                "Configure the sender with this URL and the signing key provisioned by the operator. Atomik does not issue or disclose this source's key."
+            }
         }
     }
 
-    pub(crate) fn summary(self, event: Option<&str>, payload: &Value) -> Option<Value> {
-        if self != Self::Github {
+    pub(crate) fn summary(&self, event: Option<&str>, payload: &Value) -> Option<Value> {
+        if self != &Self::Github {
             return None;
         }
         let field = |path| {
@@ -46,7 +75,7 @@ impl Blueprint {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
-    /// GitHub event names, for example ["check_suite"]. Leave empty for webhook.
+    /// GitHub event names, or a subset of an installed blueprint's allowed events. Leave empty for webhook.
     #[serde(default)]
     pub events: Vec<String>,
 }
@@ -61,6 +90,7 @@ pub enum Wake {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListenRequest {
+    /// Built-in github/webhook, or an exact operator-installed name@version.
     pub blueprint: Blueprint,
     #[serde(default)]
     pub params: Params,
@@ -118,15 +148,19 @@ impl ListenRequest {
         Ok(())
     }
 
-    pub(crate) fn validate_source(&self) -> Result<u32> {
+    pub(crate) fn validate_source(&self, installed: Option<&manifest::Manifest>) -> Result<u32> {
         if !(1..=100).contains(&self.max_events.unwrap_or(1)) {
             return Err(Error::Invalid("max_events must be between 1 and 100"));
         }
         let events = &self.params.events;
-        let valid_events = match self.blueprint {
+        let valid_events = match &self.blueprint {
             Blueprint::Webhook => events.is_empty(),
             Blueprint::Github => {
                 (1..=16).contains(&events.len()) && events.iter().all(|e| valid_name(e))
+            }
+            Blueprint::Installed(_) => {
+                installed.ok_or(Error::Corrupt)?.validate_listener(self)?;
+                true
             }
         };
         if !valid_events {
@@ -139,7 +173,7 @@ impl ListenRequest {
                 || filter.iter().any(|(k, v)| {
                     k.len() > 128
                         || v.to_string().len() > 1024
-                        || match self.blueprint {
+                        || match &self.blueprint {
                             Blueprint::Webhook => {
                                 !k.strip_prefix("$.")
                                     .is_some_and(|p| p.split('.').all(valid_name))
@@ -152,6 +186,7 @@ impl ListenRequest {
                                     "event" | "action" | "repository" | "branch" | "conclusion"
                                 ) || !v.is_string()
                             }
+                            Blueprint::Installed(_) => false, // Checked against the pinned field schema above.
                         }
                 }))
         {
@@ -191,6 +226,9 @@ impl ListenRequest {
     }
 
     pub(crate) fn matches(&self, event: Option<&str>, payload: &Value) -> bool {
+        if matches!(self.blueprint, Blueprint::Installed(_)) {
+            return false; // Installed policies match only via their typed projections.
+        }
         if self.blueprint == Blueprint::Github
             && !self.params.events.iter().any(|e| Some(e.as_str()) == event)
         {
@@ -199,7 +237,7 @@ impl ListenRequest {
         self.filter
             .iter()
             .flatten()
-            .all(|(k, expected)| match self.blueprint {
+            .all(|(k, expected)| match &self.blueprint {
                 Blueprint::Webhook => {
                     k.strip_prefix("$.")
                         .and_then(|p| p.split('.').try_fold(payload, |v, field| v.get(field)))
@@ -216,6 +254,7 @@ impl ListenRequest {
                     };
                     payload.pointer(path) == Some(expected)
                 }
+                Blueprint::Installed(_) => false,
             })
     }
 }

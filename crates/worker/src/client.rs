@@ -10,7 +10,10 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::time::timeout;
 
-use crate::{AckRequest, Claim, ClaimRequest, MAX_LEASE_SECONDS, MAX_WAIT_MS, RECORD_VERSION};
+use crate::{
+    AckRequest, Claim, ClaimRequest, MAX_LEASE_SECONDS, MAX_WAIT_MS, PublishReceipt,
+    PublishRequest, RECORD_VERSION, ReplyRequest,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -18,6 +21,10 @@ pub enum ClientError {
     Invalid(&'static str),
     #[error("worker credential rejected")]
     Unauthorized,
+    #[error("worker has no publish grant for this destination")]
+    PublishForbidden,
+    #[error("idempotency key already used for a different publication")]
+    PublishConflict,
     #[error("lease is no longer valid")]
     LeaseLost,
     #[error("worker service returned HTTP {0}")]
@@ -74,16 +81,24 @@ impl WorkerClient {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(serde_json::to_vec(body)?)))
             .map_err(|_| ClientError::Invalid("invalid worker request"))?;
+        self.send(request, wait_ms).await
+    }
+
+    async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+        wait_ms: u32,
+    ) -> Result<(StatusCode, Bytes), ClientError> {
         timeout(Duration::from_millis(u64::from(wait_ms) + 5000), async {
             let response = self.http.request(request).await?;
             let status = response.status();
             if status == StatusCode::UNAUTHORIZED {
                 return Err(ClientError::Unauthorized);
             }
-            if status == StatusCode::CONFLICT {
-                return Err(ClientError::LeaseLost);
+            if status == StatusCode::FORBIDDEN {
+                return Err(ClientError::PublishForbidden);
             }
-            if !status.is_success() {
+            if !status.is_success() && status != StatusCode::CONFLICT {
                 return Err(ClientError::Status(status));
             }
             let bytes = Limited::new(response.into_body(), 64 * 1024)
@@ -91,6 +106,14 @@ impl WorkerClient {
                 .await
                 .map_err(|_| ClientError::Invalid("incomplete or oversized response"))?
                 .to_bytes();
+            if status == StatusCode::CONFLICT {
+                let info: serde_json::Value = serde_json::from_slice(&bytes)?;
+                return Err(if info["code"] == "publish_conflict" {
+                    ClientError::PublishConflict
+                } else {
+                    ClientError::LeaseLost
+                });
+            }
             Ok((status, bytes))
         })
         .await
@@ -147,5 +170,60 @@ impl WorkerClient {
             return Err(ClientError::Status(status));
         }
         Ok(())
+    }
+
+    /// Commits the send intent; acceptance is not a delivery acknowledgment.
+    pub async fn publish(&self, message: &PublishRequest) -> Result<PublishReceipt, ClientError> {
+        self.enqueue("/v1/outbox/messages", message).await
+    }
+
+    /// Atomically acknowledges an inbox lease and commits its outgoing reply.
+    pub async fn acknowledge_and_publish(
+        &self,
+        claim: &Claim,
+        message: &PublishRequest,
+    ) -> Result<PublishReceipt, ClientError> {
+        self.enqueue(
+            "/v1/outbox/replies",
+            &ReplyRequest {
+                claim: AckRequest {
+                    event_id: claim.record.event_id.clone(),
+                    claim_token: claim.claim_token.clone(),
+                },
+                message: message.clone(),
+            },
+        )
+        .await
+    }
+
+    async fn enqueue(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<PublishReceipt, ClientError> {
+        let (status, bytes) = self.post(path, body, 0).await?;
+        if status != StatusCode::ACCEPTED {
+            return Err(ClientError::Status(status));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn outbox_receipt(&self, id: &str) -> Result<PublishReceipt, ClientError> {
+        if !id.strip_prefix("msg_").is_some_and(|s| {
+            s.len() == 20
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }) {
+            return Err(ClientError::Invalid("invalid outbox message ID"));
+        }
+        let request = Request::get(format!("http://{}/v1/outbox/messages/{id}", self.addr))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| ClientError::Invalid("invalid receipt request"))?;
+        let (status, bytes) = self.send(request, 0).await?;
+        if status != StatusCode::OK {
+            return Err(ClientError::Status(status));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 }

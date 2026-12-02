@@ -1,4 +1,6 @@
-use std::{net::SocketAddrV4, path::Path, process::Stdio, time::Duration};
+mod common;
+use common::{inbox, operator, start_local, tool};
+use std::{net::SocketAddrV4, path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use atomik_worker::{ClientError, EventData, EventRecord, WorkerClient};
@@ -8,55 +10,10 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use rmcp::{
-    Peer, RoleClient, ServiceExt,
-    model::{CallToolRequestParams, JsonObject},
-    object,
-    transport::TokioChildProcess,
-};
+use rmcp::{Peer, RoleClient, ServiceExt, object, transport::TokioChildProcess};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
-    time::timeout,
-};
-
-fn inbox(dir: &Path, key: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_inbox"));
-    cmd.current_dir(dir)
-        .env("INBOX_DB_PATH", dir.join("inbox.db"))
-        .env("INBOX_MASTER_KEY", key)
-        .kill_on_drop(true);
-    cmd
-}
-
-async fn start_local(cmd: &mut Command, ready_prefix: &str) -> Result<(Child, SocketAddrV4)> {
-    let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::piped()).spawn()?;
-    let mut lines = BufReader::new(child.stderr.take().context("missing service stderr")?).lines();
-    let line = timeout(Duration::from_secs(10), lines.next_line())
-        .await??
-        .context("service exited before binding")?;
-    let addr: SocketAddrV4 = line
-        .strip_prefix(ready_prefix)
-        .with_context(|| format!("service did not start: {line}"))?
-        .parse()?;
-    ensure!(addr.ip().is_loopback(), "service must be local");
-    Ok((child, addr))
-}
-
-async fn tool(peer: &Peer<RoleClient>, name: &'static str, args: JsonObject) -> Result<Value> {
-    let reply = peer
-        .call_tool(CallToolRequestParams::new(name).with_arguments(args))
-        .await?;
-    ensure!(reply.is_error != Some(true), "{name} returned a tool error");
-    let text = reply
-        .content
-        .first()
-        .and_then(|c| c.as_text())
-        .context("missing MCP text result")?;
-    Ok(serde_json::from_str(&text.text)?)
-}
+use tokio::time::timeout;
 
 struct MockGitHub<'a> {
     url: &'a str,
@@ -207,18 +164,6 @@ async fn github_check_suite_over_loopback() -> Result<()> {
     gateway.kill().await?;
     dir.close()?;
     result.context("local GitHub test timed out")?
-}
-
-async fn operator(cmd: &mut Command, input: Option<Value>) -> Result<Value> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().context("missing stdin")?;
-    if let Some(value) = input {
-        stdin.write_all(&serde_json::to_vec(&value)?).await?;
-    }
-    drop(stdin);
-    let output = child.wait_with_output().await?;
-    ensure!(output.status.success(), "operator command failed");
-    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 // This database belongs to the recording application, not Atomik.

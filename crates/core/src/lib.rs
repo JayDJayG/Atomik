@@ -1,11 +1,16 @@
 mod blueprint;
 mod crypto;
+mod manifest;
+mod outbox;
 mod record;
 mod registry;
+mod signed_json;
 mod worker;
 
 pub use blueprint::{Blueprint, ListenRequest, WorkerSubscription};
 pub use crypto::{MasterKey, generate_key};
+pub use manifest::MAX_MANIFEST_BYTES;
+pub use outbox::{AttemptResult, SendAttempt};
 pub use registry::{Created, Delivery, DeliveryHeaders, DeliveryTarget, Registry};
 pub use worker::WorkerQueue;
 
@@ -22,10 +27,20 @@ pub enum Error {
     Gone,
     #[error("signature verification failed")]
     Unauthorized,
+    #[error("blueprint signing credential unavailable")]
+    CredentialUnavailable,
     #[error("worker credential rejected")]
     WorkerUnauthorized,
     #[error("claim is not current")]
     InvalidClaim,
+    #[error("not authorized to publish to this destination")]
+    PublishForbidden,
+    #[error("idempotency key already used for a different publication")]
+    PublishConflict,
+    #[error("outbox queue limit reached")]
+    OutboxFull,
+    #[error("outbox message not found")]
+    MessageNotFound,
     #[error("listener rate limit reached")]
     RateLimited,
     #[error("payload exceeds 256 KiB")]

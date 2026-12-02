@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription, crypto,
-    record,
+    manifest, record,
 };
 
 #[derive(Clone)]
@@ -21,7 +21,8 @@ pub struct Registry {
 #[derive(Serialize)]
 pub struct Created {
     pub listener_id: String,
-    pub secret: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     pub url: String,
     pub expires_at: String,
     pub wake: &'static str,
@@ -106,7 +107,7 @@ impl Registry {
                     [registry.key.registry_tag().as_slice()],
                 )?;
             }
-            1 | 2 => {
+            1..=4 => {
                 let tag: Vec<u8> =
                     tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
                 if tag.as_slice() != registry.key.registry_tag() {
@@ -119,6 +120,12 @@ impl Registry {
         }
         if version < 2 {
             tx.execute_batch(include_str!("worker_v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("blueprints_v3.sql"))?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("outbox_v4.sql"))?;
         }
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
@@ -152,11 +159,17 @@ impl Registry {
         origin: &str,
         consumer: Option<&str>,
     ) -> Result<Created> {
-        let ttl = request.validate_source()?;
         let id = crypto::new_id("lsn")?;
         let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let installed = manifest::resolve(&tx, &request.blueprint)?;
+        if let Blueprint::Installed(reference) = &request.blueprint
+            && manifest::disabled(&tx, reference)?
+        {
+            return Err(Error::Invalid("blueprint version has been disabled"));
+        }
+        let ttl = request.validate_source(installed.as_ref())?;
         if let Some(name) = consumer
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM consumers WHERE name=?1)",
@@ -177,7 +190,7 @@ impl Registry {
         audit(&tx, &id, "listener.created", None)?;
         tx.commit()?;
         Ok(Created {
-            secret: self.key.signing_secret(&id),
+            secret: installed.is_none().then(|| self.key.signing_secret(&id)),
             url: format!("{origin}/l/{id}"),
             listener_id: id,
             expires_at,
@@ -222,12 +235,17 @@ impl Registry {
             "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners WHERE id=?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
         ).optional()?.ok_or(Error::NotFound)?;
+        let configuration: Value = stored_json(&spec)?;
+        let raw_allowed = matches!(
+            configuration["blueprint"].as_str(),
+            Some("github" | "webhook")
+        );
         let mut stmt = tx.prepare(
             "SELECT e.id,strftime('%Y-%m-%dT%H:%M:%SZ',e.received_at,'unixepoch'),j.status,
-             CASE WHEN length(CAST(e.payload AS BLOB))<=4096 THEN e.payload END, e.summary FROM events e
+             CASE WHEN ?2 AND length(CAST(e.payload AS BLOB))<=4096 THEN e.payload END, e.summary FROM events e
              JOIN jobs j ON j.event_id=e.id WHERE e.listener_id=?1 ORDER BY e.rowid DESC LIMIT 10",
         )?;
-        let rows = stmt.query_map([id], |r| {
+        let rows = stmt.query_map((id, raw_allowed), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -244,7 +262,7 @@ impl Registry {
                 "payload_omitted":payload.is_none(), "untrusted_payload":payload.as_deref().map(stored_json::<Value>).transpose()?}));
         }
         Ok(
-            json!({"listener_id":id, "configuration":stored_json::<Value>(&spec)?, "status":status,
+            json!({"listener_id":id, "configuration":configuration, "status":status,
             "event_count":count, "max_events":max, "expires_at":expires, "events":events,"delivery":DeliveryTarget::from(consumer)}),
         )
     }
@@ -272,6 +290,28 @@ impl Registry {
     }
 
     pub fn deliver(&self, id: &str, h: DeliveryHeaders<'_>, body: &[u8]) -> Result<Delivery> {
+        self.deliver_with_headers(
+            id,
+            |name| {
+                Ok(match name {
+                    "x-hub-signature-256" => h.github_signature,
+                    "x-github-event" => h.github_event,
+                    "x-github-delivery" => h.github_delivery,
+                    "x-signature-256" => h.signature,
+                    "x-idempotency-key" => h.idempotency_key,
+                    _ => None,
+                })
+            },
+            body,
+        )
+    }
+
+    pub fn deliver_with_headers<'a>(
+        &self,
+        id: &str,
+        header: impl Fn(&str) -> Result<Option<&'a str>>,
+        body: &[u8],
+    ) -> Result<Delivery> {
         if body.len() > MAX_BODY {
             return Err(Error::TooLarge);
         }
@@ -299,31 +339,49 @@ impl Registry {
             return Err(Error::RateLimited);
         }
         audit(&tx, id, "event.received", None)?;
-        let github = request.blueprint == Blueprint::Github;
-        let signature = if github {
-            h.github_signature
-        } else {
-            h.signature
+        let installed = manifest::resolve(&tx, &request.blueprint)?;
+        let verified = (|| -> Result<_> {
+            if let Some(m) = &installed {
+                m.verify(header(m.signature_header())?, body)?;
+                let payload = crate::signed_json::object(body)?;
+                let (key, event) = m.identify(&payload)?;
+                return Ok((Some(key.to_owned()), Some(event.to_owned()), Some(payload)));
+            }
+            let github = request.blueprint == Blueprint::Github;
+            let signature = header(if github {
+                "x-hub-signature-256"
+            } else {
+                "x-signature-256"
+            })?;
+            if !crypto::verify(&self.key.signing_secret(id), signature, body) {
+                return Err(Error::Unauthorized);
+            }
+            let key = header(if github {
+                "x-github-delivery"
+            } else {
+                "x-idempotency-key"
+            })?;
+            let event = if github {
+                header("x-github-event")?
+            } else {
+                None
+            };
+            if key.is_some_and(|k| k.trim().is_empty() || k.len() > 200)
+                || github && (key.is_none() || event.is_none_or(|s| s.is_empty() || s.len() > 64))
+            {
+                return Err(Error::Invalid("invalid or missing delivery headers"));
+            }
+            Ok((key.map(str::to_owned), event.map(str::to_owned), None))
+        })();
+        let (key, event, parsed) = match verified {
+            Ok(v) => v,
+            Err(e) => {
+                audit(&tx, id, "event.rejected", None)?;
+                tx.commit()?;
+                return Err(e);
+            }
         };
-        if !crypto::verify(&self.key.signing_secret(id), signature, body) {
-            audit(&tx, id, "event.rejected", None)?;
-            tx.commit()?;
-            return Err(Error::Unauthorized);
-        }
-        let key = if github {
-            h.github_delivery
-        } else {
-            h.idempotency_key
-        };
-        if key.is_some_and(|k| k.trim().is_empty() || k.len() > 200)
-            || github
-                && (key.is_none() || h.github_event.is_none_or(|s| s.is_empty() || s.len() > 64))
-        {
-            audit(&tx, id, "event.rejected", None)?;
-            tx.commit()?;
-            return Err(Error::Invalid("invalid or missing delivery headers"));
-        }
-        if let Some(key) = key
+        if let Some(key) = &key
             && let Some(event_id) = tx
                 .query_row(
                     "SELECT id FROM events WHERE listener_id=?1 AND delivery_key=?2",
@@ -339,30 +397,58 @@ impl Registry {
             tx.commit()?;
             return Err(Error::Gone);
         }
-        let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        let Some(payload) = parsed.or_else(|| serde_json::from_slice::<Value>(body).ok()) else {
             audit(&tx, id, "event.rejected", None)?;
             tx.commit()?;
             return Err(Error::Invalid("expected a signed JSON payload"));
         };
-        if !request.matches(h.github_event, &payload) {
-            audit(&tx, id, "event.skipped", None)?;
-            tx.commit()?;
-            return Ok(Delivery::Skipped);
-        }
+        let (summary, projection, stored_payload) = if let Some(m) = &installed {
+            let now = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+            match m.project(
+                &request,
+                event.as_deref().ok_or(Error::Corrupt)?,
+                &payload,
+                now,
+            ) {
+                Ok(Some(data)) => (
+                    Some(serde_json::to_string(&data).map_err(|_| Error::Corrupt)?),
+                    Some(record::Projection::from(data)),
+                    "null".to_owned(), // Installed sources never persist their raw body.
+                ),
+                Ok(None) => {
+                    audit(&tx, id, "event.skipped", None)?;
+                    tx.commit()?;
+                    return Ok(Delivery::Skipped);
+                }
+                Err(e) => {
+                    audit(&tx, id, "event.rejected", None)?;
+                    tx.commit()?;
+                    return Err(e);
+                }
+            }
+        } else {
+            if !request.matches(event.as_deref(), &payload) {
+                audit(&tx, id, "event.skipped", None)?;
+                tx.commit()?;
+                return Ok(Delivery::Skipped);
+            }
+            let summary = request
+                .blueprint
+                .summary(event.as_deref(), &payload)
+                .map(|s| s.to_string());
+            let projection = consumer
+                .as_ref()
+                .map(|_| record::builtin(&request.blueprint, event.as_deref(), &payload))
+                .transpose()?;
+            (summary, projection, payload.to_string())
+        };
         let event_id = crypto::new_id("evt")?;
-        let summary = request
-            .blueprint
-            .summary(h.github_event, &payload)
-            .map(|s| s.to_string());
         let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)
             VALUES (?1,?2,?3,?4,?5) RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',received_at,'unixepoch')",
-            params![event_id,id,key,payload.to_string(),summary], |r| r.get::<_,String>(0))?;
+            params![event_id,id,key,stored_payload,summary], |r| r.get::<_,String>(0))?;
         if let Some(owner) = consumer {
-            let record = record::project(
-                request.blueprint,
-                h.github_event,
-                &payload,
-                &event_id,
+            let record = projection.ok_or(Error::Corrupt)?.into_record(
+                event_id.clone(),
                 id,
                 key,
                 received_at,

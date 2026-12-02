@@ -1,8 +1,9 @@
 mod gateway;
 mod mcp;
+mod outbox;
 mod worker;
 
-use std::{env, path::PathBuf};
+use std::{env, fs::File, io::Read, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use atomik_core::{MasterKey, Registry};
@@ -40,6 +41,28 @@ enum Command {
         #[command(subcommand)]
         command: WorkerCommand,
     },
+    /// Install or inspect declarative trusted source blueprints.
+    Blueprint {
+        #[command(subcommand)]
+        command: BlueprintCommand,
+    },
+    /// Manage publish permissions, delivery and receipts for outbound webhooks.
+    Outbox {
+        #[command(subcommand)]
+        command: outbox::Command,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlueprintCommand {
+    /// Install an immutable version from a local JSON file.
+    Install { file: PathBuf },
+    /// List built-ins and installed versions.
+    Ls,
+    /// Show the allowed events and output field types (no credentials).
+    Show { reference: String },
+    /// Withdraw this version: stop new bindings, matches, and leases.
+    Disable { reference: String },
 }
 
 #[derive(Subcommand)]
@@ -53,6 +76,15 @@ enum WorkerCommand {
         #[arg(long, default_value_t = 8788)]
         port: u16,
     },
+}
+
+fn read_policy(file: PathBuf) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(file)
+        .context("opening policy file")?
+        .take(atomik_core::MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn public_origin() -> Result<String> {
@@ -106,6 +138,19 @@ async fn main() -> Result<()> {
         Command::Show { listener_id } => registry.get(&listener_id)?,
         Command::Logs { listener_id } => registry.logs(&listener_id)?,
         Command::Cancel { listener_id } => registry.cancel(&listener_id)?,
+        Command::Outbox { command } => outbox::run(registry, command).await?,
+        Command::Blueprint { command } => match command {
+            BlueprintCommand::Install { file } => {
+                let bytes = read_policy(file)?;
+                serde_json::json!({"installed":registry.install_blueprint(&bytes)?})
+            }
+            BlueprintCommand::Ls => registry.list_blueprints()?,
+            BlueprintCommand::Show { reference } => registry.describe_blueprint(reference)?,
+            BlueprintCommand::Disable { reference } => {
+                registry.disable_blueprint(&reference)?;
+                serde_json::json!({"disabled":reference})
+            }
+        },
         Command::Worker { command } => match command {
             WorkerCommand::Add { name } => {
                 serde_json::json!({"consumer":name, "token":registry.add_consumer(&name)?})

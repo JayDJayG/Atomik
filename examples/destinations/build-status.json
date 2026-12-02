@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "build-status",
+  "version": 1,
+  "url": "https://status.example.com/events",
+  "event": "build.summary",
+  "secret_ref": "STATUS",
+  "fields": {
+    "commit": "string",
+    "passed": "boolean"
+  }
+}

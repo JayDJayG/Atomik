@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "build",
+  "version": 1,
+  "verify": {
+    "scheme": "hmac-sha256",
+    "header": "X-Build-Signature",
+    "secret_ref": "BUILD"
+  },
+  "event": { "path": "$.event", "allow": ["build.completed"] },
+  "delivery_id": "$.delivery_id",
+  "freshness": { "unix_seconds": "$.sent_at", "max_age_seconds": 300 },
+  "fields": [
+    { "name": "repository", "path": "$.build.repository", "type": "string", "equals": "example/widget" },
+    { "name": "commit", "path": "$.build.commit", "type": "string" },
+    { "name": "passed", "path": "$.build.passed", "type": "boolean", "equals": true }
+  ]
+}

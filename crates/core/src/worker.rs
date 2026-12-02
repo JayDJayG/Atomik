@@ -4,14 +4,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Registry, Result, generate_key, registry::audit};
 
-fn digest(token: &str) -> [u8; 32] {
+pub(crate) fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
 /// Scoped capability issued only after validating the worker's credential.
 pub struct WorkerQueue {
-    registry: Registry,
-    consumer: String,
+    pub(crate) registry: Registry,
+    pub(crate) consumer: String,
 }
 
 impl Registry {
@@ -68,6 +68,10 @@ impl WorkerQueue {
         let row: Option<(String, String)> = tx.query_row(
             "SELECT event_id,record FROM jobs WHERE consumer=?1 AND
                 (status='pending' OR (status='leased' AND lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)))
+             AND NOT EXISTS (
+                 SELECT 1 FROM events e JOIN listeners l ON l.id=e.listener_id
+                 JOIN disabled_blueprints d ON d.reference=json_extract(l.spec,'$.blueprint')
+                 WHERE e.id=jobs.event_id)
              ORDER BY rowid LIMIT 1",
             [&self.consumer],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -96,6 +100,17 @@ impl WorkerQueue {
     pub fn acknowledge(&self, event_id: &str, claim_token: &str) -> Result<()> {
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.acknowledge_tx(&tx, event_id, claim_token)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        event_id: &str,
+        claim_token: &str,
+    ) -> Result<()> {
         let updated = tx.execute(
             "UPDATE jobs SET status='acknowledged',claim_digest=NULL,lease_until_ms=NULL
             WHERE event_id=?1 AND consumer=?2 AND status='leased' AND claim_digest=?3
@@ -110,8 +125,6 @@ impl WorkerQueue {
             [event_id],
             |r| r.get(0),
         )?;
-        audit(&tx, &listener, "worker.acknowledged", Some(event_id))?;
-        tx.commit()?;
-        Ok(())
+        audit(tx, &listener, "worker.acknowledged", Some(event_id))
     }
 }

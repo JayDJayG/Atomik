@@ -54,7 +54,11 @@ impl MasterKey {
 }
 
 pub(crate) fn verify(secret: &str, header: Option<&str>, body: &[u8]) -> bool {
-    let Some(hex_mac) = header.and_then(|v| v.strip_prefix("sha256=")) else {
+    verify_hex(secret, header.and_then(|v| v.strip_prefix("sha256=")), body)
+}
+
+pub(crate) fn verify_hex(secret: &str, hex_mac: Option<&str>, body: &[u8]) -> bool {
+    let Some(hex_mac) = hex_mac else {
         return false;
     };
     let mut expected = [0; 32];

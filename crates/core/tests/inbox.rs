@@ -39,7 +39,8 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
     })), "http://localhost:8787").unwrap();
     let id = &listener.listener_id;
     let body = br#"{ "repository":{"full_name":"acme/widget"}, "action":"completed", "check_suite":{"head_branch":"main","conclusion":"success"} }"#;
-    let signature = sign(&listener.secret, body);
+    let secret = listener.secret.as_deref().unwrap();
+    let signature = sign(secret, body);
     let headers = |name| DeliveryHeaders {
         github_signature: Some(&signature),
         github_event: Some(name),
@@ -79,8 +80,8 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
         result["events"][0]["untrusted_payload"]["action"],
         "completed"
     );
-    assert!(!result.to_string().contains(&listener.secret));
-    assert!(!db.logs(id).unwrap().to_string().contains(&listener.secret));
+    assert!(!result.to_string().contains(secret));
+    assert!(!db.logs(id).unwrap().to_string().contains(secret));
     assert!(
         Registry::open(
             &path,
@@ -108,7 +109,7 @@ fn competing_matches_cannot_consume_the_same_last_slot() {
                 let barrier = barrier.clone();
                 let db = &db;
                 let id = &listener.listener_id;
-                let sig = sign(&listener.secret, b"{}");
+                let sig = sign(listener.secret.as_deref().unwrap(), b"{}");
                 s.spawn(move || {
                     barrier.wait();
                     match db.deliver(
@@ -149,7 +150,7 @@ fn a_failed_job_insert_never_leaves_an_accepted_event() {
         db.deliver(
             &l.listener_id,
             DeliveryHeaders {
-                signature: Some(&sign(&l.secret, body)),
+                signature: Some(&sign(l.secret.as_deref().unwrap(), body)),
                 ..Default::default()
             },
             body,
@@ -211,7 +212,7 @@ fn unsupported_grants_and_wakes_are_not_silently_downgraded() {
             db.deliver(
                 &l.listener_id,
                 DeliveryHeaders {
-                    signature: Some(&sign(&l.secret, b"{}")),
+                    signature: Some(&sign(l.secret.as_deref().unwrap(), b"{}")),
                     ..Default::default()
                 },
                 b"{}"
@@ -271,7 +272,7 @@ fn only_operator_bound_webhooks_produce_worker_records() {
         .deliver(
             &listener.listener_id,
             DeliveryHeaders {
-                signature: Some(&sign(&listener.secret, body)),
+                signature: Some(&sign(listener.secret.as_deref().unwrap(), body)),
                 ..Default::default()
             },
             body,

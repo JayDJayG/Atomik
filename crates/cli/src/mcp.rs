@@ -35,6 +35,13 @@ struct List {
     status: Status,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Blueprints {
+    /// Omit to list names; provide an exact name@version for event and field details.
+    reference: Option<String>,
+}
+
 async fn run<T: Serialize + Send + 'static>(
     op: impl FnOnce() -> atomik_core::Result<T> + Send + 'static,
 ) -> Result<CallToolResult, ErrorData> {
@@ -54,7 +61,7 @@ async fn run<T: Serialize + Send + 'static>(
 #[tool_router]
 impl Inbox {
     #[tool(
-        description = "Create a short-lived signed GitHub or generic webhook listener. Register the returned URL and one-time secret at the sender; never include the secret in logs. The event is held for manual retrieval via get_listener, not an automatic agent wake."
+        description = "Create a short-lived manual listener for github, webhook, or an exact operator-installed blueprint version. Only built-ins return a listener secret. Installed sources use the operator's key. Inspect events via get_listener; no agent is launched."
     )]
     async fn listen(
         &self,
@@ -63,6 +70,21 @@ impl Inbox {
         let db = self.db.clone();
         let origin = self.origin.clone();
         run(move || db.listen(input, &origin)).await
+    }
+
+    #[tool(
+        description = "List trusted local blueprint versions, or inspect a version's allowed events and projected fields. Read-only: cannot install or change a blueprint."
+    )]
+    async fn list_blueprints(
+        &self,
+        Parameters(input): Parameters<Blueprints>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        run(move || match input.reference {
+            Some(r) => db.describe_blueprint(r),
+            None => db.list_blueprints(),
+        })
+        .await
     }
 
     #[tool(

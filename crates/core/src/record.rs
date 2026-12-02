@@ -1,4 +1,4 @@
-use crate::Blueprint;
+use crate::{Blueprint, Error, Result};
 use atomik_worker::{EventData, EventRecord, RECORD_VERSION};
 use serde_json::Value;
 
@@ -63,15 +63,46 @@ impl Fields {
     }
 }
 
-pub(crate) fn project(
-    blueprint: Blueprint,
+pub(crate) struct Projection {
+    pub data: EventData,
+    flags: Fields,
+}
+
+impl From<EventData> for Projection {
+    fn from(data: EventData) -> Self {
+        Self {
+            data,
+            flags: Fields::default(),
+        }
+    }
+}
+
+impl Projection {
+    pub fn into_record(
+        self,
+        event_id: String,
+        listener_id: &str,
+        delivery_id: Option<String>,
+        received_at: String,
+    ) -> EventRecord {
+        EventRecord {
+            schema_version: RECORD_VERSION,
+            event_id,
+            listener_id: listener_id.into(),
+            delivery_id,
+            received_at,
+            data: self.data,
+            missing_fields: self.flags.missing,
+            truncated_fields: self.flags.truncated,
+        }
+    }
+}
+
+pub(crate) fn builtin(
+    blueprint: &Blueprint,
     event: Option<&str>,
     payload: &Value,
-    event_id: &str,
-    listener_id: &str,
-    delivery_id: Option<&str>,
-    received_at: String,
-) -> EventRecord {
+) -> Result<Projection> {
     let mut fields = Fields::default();
     let data = match (blueprint, event) {
         (Blueprint::Github, Some("issues")) => {
@@ -90,18 +121,13 @@ pub(crate) fn project(
         (Blueprint::Github, Some(event)) => EventData::Github {
             event: event.into(),
         },
-        _ => EventData::Webhook,
+        (Blueprint::Webhook, _) => EventData::Webhook,
+        _ => return Err(Error::Corrupt),
     };
-    EventRecord {
-        schema_version: RECORD_VERSION,
-        event_id: event_id.into(),
-        listener_id: listener_id.into(),
-        delivery_id: delivery_id.map(str::to_owned),
-        received_at,
+    Ok(Projection {
         data,
-        missing_fields: fields.missing,
-        truncated_fields: fields.truncated,
-    }
+        flags: fields,
+    })
 }
 
 #[cfg(test)]
@@ -117,20 +143,12 @@ mod tests {
             "issue": {"labels": labels, "updated_at": "y".repeat(129)},
             "repository": {"id": "not numeric"}
         });
-        let r = project(
-            Blueprint::Github,
-            Some("issues"),
-            &payload,
-            "evt",
-            "lsn",
-            Some("d"),
-            "now".into(),
-        );
+        let r = builtin(&Blueprint::Github, Some("issues"), &payload).unwrap();
         assert_eq!(
-            r.missing_fields,
+            r.flags.missing,
             ["action", "repository_id", "issue_number", "label_names"]
         );
-        assert_eq!(r.truncated_fields, ["issue_updated_at", "label_names"]);
+        assert_eq!(r.flags.truncated, ["issue_updated_at", "label_names"]);
         let EventData::GithubIssues {
             label_names,
             installation_id,

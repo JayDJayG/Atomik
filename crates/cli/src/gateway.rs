@@ -1,6 +1,6 @@
 use std::{net::Ipv4Addr, time::Duration};
 
-use atomik_core::{Delivery, DeliveryHeaders, Error, MAX_BODY, Registry};
+use atomik_core::{Delivery, Error, MAX_BODY, Registry};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -14,16 +14,22 @@ pub(crate) type ApiError = (StatusCode, Json<Value>);
 
 pub(crate) fn failure(error: Error) -> ApiError {
     let status = match error {
-        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::NotFound | Error::MessageNotFound => StatusCode::NOT_FOUND,
         Error::Gone => StatusCode::GONE,
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::Unauthorized | Error::WorkerUnauthorized => StatusCode::UNAUTHORIZED,
-        Error::InvalidClaim => StatusCode::CONFLICT,
+        Error::InvalidClaim | Error::PublishConflict => StatusCode::CONFLICT,
+        Error::PublishForbidden => StatusCode::FORBIDDEN,
         Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        Error::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        Error::RateLimited | Error::OutboxFull => StatusCode::TOO_MANY_REQUESTS,
+        Error::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         Error::Database(_) | Error::Random | Error::Corrupt => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({"error":error.to_string()})))
+    let mut body = json!({"error":error.to_string()});
+    if matches!(error, Error::PublishConflict) {
+        body["code"] = json!("publish_conflict");
+    }
+    (status, Json(body))
 }
 
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -60,17 +66,9 @@ async fn deliver(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Delivery>), ApiError> {
-    let receipt = blocking(move || {
-        let fields = DeliveryHeaders {
-            signature: header(&headers, "x-signature-256")?,
-            github_signature: header(&headers, "x-hub-signature-256")?,
-            idempotency_key: header(&headers, "x-idempotency-key")?,
-            github_delivery: header(&headers, "x-github-delivery")?,
-            github_event: header(&headers, "x-github-event")?,
-        };
-        db.deliver(&id, fields, &body)
-    })
-    .await?;
+    let receipt =
+        blocking(move || db.deliver_with_headers(&id, |name| header(&headers, name), &body))
+            .await?;
     let code = if matches!(receipt, Delivery::Accepted { .. }) {
         StatusCode::ACCEPTED
     } else {

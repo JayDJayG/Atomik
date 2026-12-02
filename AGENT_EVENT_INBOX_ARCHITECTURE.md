@@ -4,7 +4,7 @@
 
 > **Design review:** The examples below are proposals, not tested contracts. The [assumption review](#19-assumption-review) covers provider behavior, session identity, and tool scoping. In Copilot CLI, approval (`--allow-tool`) is distinct from tool availability (`--available-tools`).
 
-> **Implementation status:** Atomik ships the Rust `inbox` CLI, SQLite registry, Axum gateway, signed `webhook` and `github` blueprints, and four stdio MCP tools. MCP listeners are manual. An operator can instead bind a **new** listener to an application consumer that claims and acknowledges events on loopback. Neither path launches an agent. See the [README](README.md) for the runnable contract; fresh/resumed runs, other providers, and retention are targets.
+> **Implementation status:** Atomik ships the Rust `inbox` CLI, SQLite registry, Axum gateway, built-in `webhook` and `github` sources, and operator-installed declarative blueprints. MCP offers four listener tools plus read-only blueprint discovery. MCP listeners are manual. An operator can instead bind a **new** listener to an application consumer that claims and acknowledges events on loopback. Neither path launches an agent. See the [operator guide](USAGE.md) for the runnable contract; fresh/resumed runs, additional verification protocols, and retention are targets.
 
 ---
 
@@ -25,7 +25,7 @@ An **event inbox for AI agents**. An agent calls `listen()` to provision a short
 ### Goals (MVP)
 1. MCP server exposing `listen`, `list_listeners`, `cancel_listener`, `get_listener`.
 2. Single HTTPS gateway with one path per webhook listener: `POST /l/:listenerId`. OAuth uses a registered redirect URI.
-3. Four blueprints: `webhook` (generic HMAC), `github`, `stripe`, `oauth_callback`.
+3. Users author blueprints for services they trust. The built-in `webhook` and `github` sources ship now; Stripe signatures and OAuth callbacks require additional reviewed protocol implementations.
 4. Persistent registry of listeners + events (SQLite).
 5. TTL sweeper + `max_events` limit.
 6. Wake adapter for **GitHub Copilot CLI** (`copilot-cli`): start a fresh run or resume a specific session.
@@ -34,7 +34,7 @@ An **event inbox for AI agents**. An agent calls `listen()` to provision a short
 9. Local dev via a tunnel (cloudflared/ngrok) so external services can reach the gateway.
 
 ### Non-Goals (MVP)
-- Agents authoring custom blueprints / arbitrary server code.
+- Agents installing verification policies or executing blueprint-supplied code. Local operators may author and install declarative policies.
 - Multi-tenant SaaS billing, org management, UI dashboard (CLI + logs only).
 - Exactly-once delivery or execution. Atomik can deduplicate accepted deliveries when the provider supplies a stable key; it cannot guarantee a provider will retry a missed delivery.
 - Non-HTTP event sources (email, queues, websockets) — design for them, don't build them.
@@ -131,7 +131,7 @@ These are storage and wire fields, independent of the Rust types chosen for them
 
 | Listener fields | Contract |
 |---|---|
-| `id`, `blueprint` | `lsn_` + 20 random URL-safe characters; one of `webhook`, `github`, `stripe`, `oauth_callback` |
+| `id`, `blueprint` | `lsn_` + 20 random URL-safe characters; a built-in or exact installed `name@version` |
 | `params`, `filter?` | JSON objects validated against the blueprint schemas |
 | `on_event`, `allowed_tools` | Original task instruction and list of tools granted within the server policy ceiling |
 | `wake`, `harness`, `session_id?`, `cwd?` | `resume`, `fresh`, or `notify`; adapter name; session required for resume/notify; working directory |
@@ -150,7 +150,7 @@ Audit actions: `listener.created`, `listener.cancelled`, `listener.expired`, `ev
 **Constraints**
 - Unique index on `(listener_id, idempotency_key)` → a verified retry of an accepted delivery gets `200` with the original event ID even after expiry; a new signed delivery to an inactive listener gets `410`.
 - Payload size cap: 256 KB (default). Reject larger with `413`.
-- For the two implemented blueprints, no per-listener signing secret is stored. Derive it with domain-separated HMAC-SHA256 keyed by `INBOX_MASTER_KEY` over the random listener ID. A separate key-check tag prevents accidentally opening the database with a different key. Keys must persist across restarts; rotation is not implemented. Future provider-issued credentials need encrypted storage or a keychain.
+- The two built-ins derive a listener signing secret using domain-separated HMAC-SHA256 keyed by `INBOX_MASTER_KEY`. Installed blueprints instead reference a source-specific signing key supplied to the gateway, never to the agent. A separate key-check tag prevents accidentally opening the database with a different registry master key.
 
 ---
 
@@ -199,7 +199,9 @@ Input: `{ "listener_id" }` → `{ "status": "cancelled" }`.
 
 ## 8. Blueprints
 
-Each blueprint is a reviewed Rust module registered by name. It declares its supported HTTP methods, parameter schema, and filter schema. Its operations are:
+Users choose trusted services. A local operator installs an immutable declarative `name@version`; agent and worker interfaces cannot install, edit, or enable policies. MCP `list_blueprints` exposes names and field contracts, not signing keys. Unknown or disabled versions cannot create listeners. See the [manifest contract and example](USAGE.md#install-a-blueprint-for-a-trusted-service).
+
+**Verification protocols**, not each service, are reviewed Rust code. The first manifest format supports POSTed JSON with raw-body HMAC-SHA256. Event identity, delivery ID, typed projections, fixed constraints, and optional freshness use bounded lookups in the authenticated body. Installed sources persist only the approved projection and receipt metadata. They cannot choose tools, a worker, an executable, or a destination. Other protocols below remain design targets. The source operations are:
 
 | Operation | Contract |
 |---|---|
@@ -251,7 +253,13 @@ Handler steps (must respond within ~2s; never wait on the agent):
 
 The private broker runs separately from webhook ingress. A bearer token selects one consumer; neither claim nor ACK accepts a consumer name. A SQLite write transaction selects and leases one eligible job. ACK checks the owner, event ID, token digest, and unexpired deadline in one transaction. Only credential and lease-token digests are stored. Audit rows record claims and acknowledgments, not tokens.
 
-The application receives a bounded, versioned record rather than a copy of the stored payload. It commits either a downstream job or a skip reason keyed by Atomik event ID **before** ACK. This makes a crash between its commit and ACK recoverable without double-enqueueing. Policy and execution are outside the broker. See the [operator setup, Rust client, and wire contract](README.md#delivering-events-to-an-application-worker).
+The application receives a bounded, versioned record rather than a copy of the stored payload. It commits either a downstream job or a skip reason keyed by Atomik event ID **before** ACK. This makes a crash between its commit and ACK recoverable without double-enqueueing. Policy and execution are outside the broker. See the [operator setup, Rust client, and wire contract](USAGE.md#delivering-events-to-an-application-worker).
+
+### Outbound delivery (implemented; no agent wake)
+
+The outbox is a separate capability, not a side effect of matching a listener. Operators install immutable destination versions and grant individual worker identities permission to publish to them. The private broker can enqueue one typed message, or ACK an inbox lease and enqueue its reply in a single SQLite transaction. Existing workers have no publish grants after migration.
+
+A separate sender leases due messages and signs the exact bytes saved at enqueue. Only the sender needs the destination's signing key. An endpoint can receive a message more than once if it accepted a request before the sender recorded the outcome. Use the signed message ID to deduplicate; a delivery receipt is not evidence that downstream work completed. See [outbox setup and wire contract](USAGE.md#publishing-through-the-outbox).
 
 ### Wake prompt construction (planned; `crates/core/src/envelope.rs`)
 The trusted instruction and the untrusted payload are kept strictly separate:
@@ -288,7 +296,7 @@ Each Rust adapter declares its name and supported wake modes. Its `wake` operati
 
 ## 11. Security Requirements (must-haves)
 
-1. **No agent-authored server code.** Blueprints are code-reviewed modules only.
+1. **No agent-authored server code.** Only reviewed Rust verifiers execute. A user-authored blueprint is data; installed policy can be narrowed at listener registration, never widened.
 2. **Provider-specific verification** on every blueprint: signed webhooks use the raw body, bearer credentials use constant-time comparison, and OAuth redirects require single-use state bound to the initiating flow.
 3. **Tool scoping:** woken run gets `allowed_tools` from the listener, which must be ⊆ `INBOX_TOOL_CEILING`. Payload content can never alter this.
 4. **Untrusted envelope** for all payload content (see §10). `on_event` comes only from the original `listen()` call.
@@ -316,6 +324,7 @@ Each Rust adapter declares its name and supported wake modes. Its `wake` operati
 | `PUBLIC_BASE_URL` | — (required) | e.g. tunnel URL |
 | `INBOX_DB_PATH` | `./inbox.db` | SQLite file |
 | `INBOX_MASTER_KEY` | — (required) | 32-byte key for secret encryption |
+| `INBOX_OUTBOX_SECRET_<ALIAS>` | unset | Sender-only HMAC key for the destination's `secret_ref` |
 | `INBOX_TOOL_CEILING` | `""` | Comma list of tools any listener may grant |
 | `INBOX_MAX_TTL` | `7d` | |
 | `INBOX_DEFAULT_TTL` | `1h` | |
@@ -337,7 +346,17 @@ inbox logs <listener_id>   # audit trail
 inbox cancel <listener_id>
 inbox worker add NAME      # operator: provision a consumer credential once
 inbox worker listen NAME   # operator: bind a new listener from a JSON source spec on stdin
-inbox worker serve [--port 8788]  # private loopback claim/ack service
+inbox worker serve [--port 8788]  # private loopback claim, ACK, publish, and receipt service
+inbox blueprint install FILE     # local operator only; immutable version
+inbox blueprint ls
+inbox blueprint show NAME@VERSION
+inbox blueprint disable NAME@VERSION  # stop new matches, bindings and leases
+inbox outbox install FILE         # install an immutable destination version
+inbox outbox grant WORKER NAME@VERSION
+inbox outbox revoke WORKER NAME@VERSION
+inbox outbox disable NAME@VERSION # withdraw the destination for all producers
+inbox outbox send [--once] [--allow-loopback]
+inbox outbox show MESSAGE_ID      # delivery receipt, not payload
 inbox replay <event_id>    # planned for agent runs; not a way to dispatch held events
 ```
 
@@ -358,7 +377,7 @@ inbox replay <event_id>    # planned for agent runs; not a way to dispatch held 
 
 ## 16. Acceptance Criteria (MVP)
 
-- [ ] With `inbox start` running and `atomik` registered with the environment references in the [Copilot quickstart](README.md#using-atomik-with-github-copilot-cli), a GitHub Copilot CLI session can discover all four tools and call `listen` for `github` to receive a URL, secret, and setup hint.
+- [ ] With `inbox start` running and `atomik` registered with the environment references in the [Copilot quickstart](USAGE.md#using-atomik-with-github-copilot-cli), a GitHub Copilot CLI session can discover all four tools and call `listen` for `github` to receive a URL, secret, and setup hint.
 - [ ] A correctly signed GitHub `check_suite` completed/success payload triggers exactly one woken run; a duplicate delivery (same `X-GitHub-Delivery`) does not.
 - [ ] An incorrectly signed request returns 401 and triggers nothing.
 - [ ] A verified but non-matching event returns 200, is logged as skipped, and does not consume `max_events`.
