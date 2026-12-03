@@ -1,5 +1,7 @@
 # Atomik operator guide
 
+Setting up your first listener? [Catch your first event](GETTING_STARTED.md) walks through a local demo and a real delivery, with or without an agent.
+
 Start the gateway, then choose who receives new matches: [inspect them in Copilot CLI](#using-atomik-with-github-copilot-cli) or [bind a listener to an application worker](#delivering-events-to-an-application-worker). To connect your own services, [install a source blueprint](#install-a-blueprint-for-a-trusted-service) for incoming events or [grant a worker an outbox destination](#publishing-through-the-outbox) for outgoing messages.
 
 ## Start the gateway

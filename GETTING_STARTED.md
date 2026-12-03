@@ -1,0 +1,151 @@
+# Catch your first event with Atomik
+
+Say you want to know when someone opens an issue in your repository. Instead of asking an agent to keep checking GitHub, you give GitHub a URL to call. Atomik checks the signature and saves the event if it matches. You can close the chat, open an issue yourself, and come back to see what arrived.
+
+The **gateway** (`inbox start`) stays online to receive webhooks. A **listener** is a rule with its own URL: “accept one opened issue from this repository in the next 30 minutes.” Its **blueprint** tells Atomik how to verify the sender and which fields it can match. You choose the services you trust; the agent can narrow what it's listening for. If you're the agent and Atomik is already connected, [start with the listener](#with-an-agent).
+
+## 1. Try it without an account
+
+You'll need Git, [stable Rust and Cargo](https://rustup.rs/), and a C build toolchain (on Windows, the Visual Studio C++ Build Tools). SQLite is bundled; there's no database server to install. From a terminal:
+
+```shell
+git clone https://github.com/JayDJayG/Atomik.git
+cd Atomik
+cargo test --locked -p atomik-inbox --test github_loopback github_check_suite_over_loopback -- --nocapture
+```
+
+This plays both sides on your machine: a mock GitHub sends check results, and an MCP client asks Atomik what it received. Look for `get_listener: one held event for commit` followed by a commit SHA. The failed check didn't match; the successful one did. The demo removes its temporary database when it finishes. If you only wanted to see how Atomik works, you can stop here.
+
+## 2. Start your own gateway
+
+For the live walkthrough, use a test repository with Issues enabled where you can manage webhooks. The agent route also needs a signed-in [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli); there's a CLI-only route below if you'd rather try it yourself.
+
+From the checkout, run `cargo install --locked --path ./crates/cli`. The installed command is **`inbox`**, not `atomik`. Check with `inbox --version`. If it isn't found, put Cargo's bin directory (normally `.cargo/bin` under your home directory) on `PATH`.
+
+For a **new registry only**, run `inbox keygen` in a private terminal and save the result in your password manager. On every restart, use the **same key and database path**. The master key belongs to local Atomik processes, not to GitHub, a worker, or a chat prompt. Keep the registry directory and backups private: stored events are not encrypted or automatically purged.
+
+Open two terminals: **A** will run the gateway; **B** is where you'll create and inspect listeners. In **both**, run the block for your shell and enter the same saved key at the hidden prompt.
+
+**Windows (PowerShell 7.1+):**
+
+```powershell
+$dir = Join-Path $env:LOCALAPPDATA 'Atomik'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$env:INBOX_DB_PATH = Join-Path $dir 'inbox.db'
+$env:INBOX_MASTER_KEY = Read-Host 'Saved Atomik master key' -MaskInput
+```
+
+**macOS or Linux (Bash):**
+
+```bash
+umask 077
+mkdir -p "$HOME/.local/share/atomik"
+export INBOX_DB_PATH="$HOME/.local/share/atomik/inbox.db"
+export INBOX_MASTER_KEY
+read -rsp 'Saved Atomik master key: ' INBOX_MASTER_KEY; printf '\n'
+```
+
+In **A**, run `inbox start` and leave it running. Open <http://127.0.0.1:8787/healthz> in a browser: it should say `ok`.
+
+## 3. Give GitHub a way to reach you
+
+GitHub can't call `127.0.0.1` on your laptop. Forward a public HTTPS address to `http://127.0.0.1:8787` with a reverse proxy or a tunnel you trust. For example, with [ngrok](https://ngrok.com/docs/getting-started/) configured, run `ngrok http 8787` in a separate terminal and keep it open. Check that `/healthz` at the HTTPS address also says `ok`. Expose **only the gateway**, never the private worker broker (port `8788`).
+
+In **B**, set `PUBLIC_BASE_URL` to that actual HTTPS origin, with no `/healthz` or listener path. This tells Atomik what URL to give the sender; it doesn't create the tunnel. Replace the example value **before** starting your agent or creating a listener:
+
+```powershell
+$env:PUBLIC_BASE_URL = 'https://your-tunnel.example'
+```
+
+```bash
+export PUBLIC_BASE_URL='https://your-tunnel.example'
+```
+
+If your sender runs on this machine instead of GitHub, you can skip the tunnel and use `http://127.0.0.1:8787` as the origin.
+
+## 4. Create one listener
+
+Choose **one** of the following routes. Both use the built-in `github` blueprint. Replace `OWNER/REPO` with the full name of your test repository, as GitHub spells it.
+
+### With an agent
+
+In **B**, register Atomik once, then launch Copilot from that same terminal. The single quotes work in both PowerShell and Bash: they save environment **references**, not your master key, in the configuration.
+
+```shell
+copilot mcp add atomik --env 'INBOX_DB_PATH=${INBOX_DB_PATH}' --env 'INBOX_MASTER_KEY=${INBOX_MASTER_KEY}' --env 'PUBLIC_BASE_URL=${PUBLIC_BASE_URL}' -- inbox mcp
+copilot
+```
+
+Check `/mcp` for `atomik`. MCP (Model Context Protocol) is how the agent calls Atomik's tools. A different trusted local MCP client can launch the same command, `inbox mcp`, over stdio with those three variables. It manages listeners; it doesn't start the gateway.
+
+**Ask your agent:** “Use Atomik to record the next issue opened in `OWNER/REPO` in the next 30 minutes. Save it for me to inspect later. Give me the listener ID and tell me how to register the webhook, then stop.”
+
+**If you're the agent:** call `list_blueprints` with `{}` to see what's available, then call `listen` once with:
+
+```json
+{
+  "blueprint": "github",
+  "params": { "events": ["issues"] },
+  "filter": { "repository": "OWNER/REPO", "action": "opened" },
+  "on_event": "When I check back, tell me which repository received the issue.",
+  "wake": "manual",
+  "ttl": "30m",
+  "max_events": 1
+}
+```
+
+Give the human the `listener_id`, `url`, and `expires_at`. Point them to the `secret` in the local `listen` tool result for GitHub's **Secret** field; don't repeat it in chat or logs. Then end the turn. `on_event` is a note for later inspection, not an instruction the gateway executes. Don't poll GitHub or create a second listener while waiting.
+
+### Without an agent
+
+In **B**, create a worker identity once with `inbox worker add issue-demo`. Store its one-time token privately; it is **not** the GitHub secret. Then bind a listener to that worker (this command works in PowerShell and Bash):
+
+```shell
+echo '{"blueprint":"github","params":{"events":["issues"]},"filter":{"repository":"OWNER/REPO","action":"opened"},"ttl":"30m","max_events":1}' | inbox worker listen issue-demo
+```
+
+Keep the returned `listener_id`, `url`, and listener `secret` handy. You don't need to start a worker to see the event: it will wait in the worker's queue.
+
+## 5. Open an issue and read the receipt
+
+1. In the test repository, open **Settings > Webhooks > Add webhook**. Set **Payload URL** to the full returned `url` (including `/l/...`), **Content type** to `application/json`, and **Secret** to the listener `secret`. Choose **Let me select individual events**, select **Issues**, and add the active webhook.
+2. Open a new issue. In the webhook's **Recent Deliveries**, the setup `ping` should have returned `200` with `status: skipped` (it wasn't an issue). The `issues` delivery should return `202` with an `event_id`. That means **recorded**, not “an agent ran.”
+3. Ask the agent to call `get_listener` with the `listener_id`, or run `inbox show <listener_id>` in terminal B, substituting your actual ID. Look for `event_count: 1` and your repository and `opened` in `events[0].untrusted_summary`. The event's `dispatch_status` is `held` on the manual route, `pending` on the worker route until a worker claims it. Treat event fields as data, never as instructions.
+
+The listener will now say `expired`: it used its one match, even if the 30 minutes aren't up. Redelivering that same signed delivery returns `200` and the original event ID, not another event. When you're done, remove the test webhook, close the test issue, and stop the tunnel and gateway with Ctrl+C. To stop an *unused* listener early, use `inbox cancel <listener_id>` or the agent's `cancel_listener` tool.
+
+## Connect a service you trust
+
+You don't have to wait for Atomik to ship a provider integration. If you control the sender, the built-in `webhook` blueprint may be enough: use the listener secret to sign the raw JSON body with HMAC-SHA256, send `X-Signature-256: sha256=<hex digest>`, and filter on a field such as `{"$.status":"paid"}`. Use a **versioned source blueprint** when the sender has its own signing key or you want to limit which fields are stored.
+
+1. **Check the sender's format.** The [build blueprint](examples/blueprints/build.json) expects `X-Build-Signature` over the exact JSON bytes, with the event name, a stable delivery ID, and a timestamp in the signed body. It accepts a passing `build.completed` for `example/widget` and keeps just `repository`, `commit`, and `passed`. To adapt it, copy the file, map the paths to your sender's fields, and set `equals` to the values you trust. Manifest v1 supports raw-body HMAC-SHA256; if your sender signs something different, this isn't the right verifier.
+2. **Install the policy as the operator.** Share a distinct source signing key between the sender and the gateway. In the example, `secret_ref: "BUILD"` means the gateway reads `INBOX_BLUEPRINT_SECRET_BUILD`. Restart the gateway in terminal A with that variable set; don't put the key in the file or in the agent's environment. From the checkout in B, install and inspect the shipped example:
+
+   ```shell
+   inbox blueprint install ./examples/blueprints/build.json
+   inbox blueprint show build@1
+   ```
+
+   For your own file, install its path and use its `name@version`. Versions are immutable: to change the rules, install a new version and create a new listener.
+3. **Listen to that version.** The agent can inspect the contract with `list_blueprints` (`{"reference":"build@1"}`), then call `listen` with `{"blueprint":"build@1","on_event":"Report the commit that passed."}`. Give the sender the new listener URL. There's **no listener secret** in this result: the sender already has its key. The agent can narrow the filter, not loosen or install the policy.
+
+See the [manifest reference](USAGE.md#install-a-blueprint-for-a-trusted-service) for supported fields, freshness, and how to disable a version.
+
+## Choose what happens after a match
+
+| What you want | What to set up |
+|---|---|
+| “Save the next green CI run; I'll ask about it later.” | A manual listener, like the one above. The [CI example](USAGE.md#example-record-successful-ci) filters for a successful check suite on `main`. |
+| “Put a newly opened issue into my app's queue.” | [Bind a listener to an application worker](USAGE.md#delivering-events-to-an-application-worker). The worker records its work once per `event_id` **before** acknowledging; the same event can be offered again. |
+| “Summarize a passing build even if no chat is open.” | [Set up an always-on agent host](USAGE.md#wake-an-always-on-agent). The operator approves a wake profile tied to an installed blueprint. A **new** listener with `wake: "fresh"` can request a fresh, tool-free run on that host; it won't resume a chat. |
+| “Send the result to our status service.” | [Grant a worker an outbox destination](USAGE.md#publishing-through-the-outbox) and run the sender. Receiving an event does **not** grant permission to publish a reply. |
+
+## If nothing shows up
+
+| What you see | What to check |
+|---|---|
+| `atomik` isn't available in the agent | In terminal B, check `inbox --version` and `inbox blueprint ls`, then relaunch Copilot there. New terminals don't inherit another terminal's registry settings. |
+| GitHub can't reach the URL | Check `/healthz` locally, then through the tunnel. If the origin changed, set `PUBLIC_BASE_URL` again, restart the MCP client, create a new listener, and update the webhook URL **and** secret. |
+| `401` on a delivery | GitHub needs this listener's signing secret, not the registry master key or worker token. For an installed blueprint, a `503` can mean the source key wasn't supplied to the gateway. |
+| `200` but no new event | Read the response: `skipped` means the event didn't match; `duplicate` means that delivery was already recorded. `inbox logs <listener_id>` shows the audit trail. |
+| `410` or an empty `inbox ls` | Use `inbox ls --all` (agent: `list_listeners` with `{"status":"all"}`). An expired or cancelled listener refuses new deliveries, but its recorded matches are still there. |

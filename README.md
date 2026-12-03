@@ -2,6 +2,8 @@
 
 Atomik gives agents and applications an inbox for signed webhooks and an outbox for messages to destinations you approve. An agent creates a short-lived listener and ends its turn instead of polling a service. Atomik's Rust gateway stays online, verifies each delivery, and records matches in SQLite.
 
+**New to Atomik? [Catch your first event](GETTING_STARTED.md).** Start with a local demo that needs no credentials, then catch a real GitHub issue with an agent or just the CLI. The guide also shows how to write a blueprint for a service you trust.
+
 ## Example: wait for CI without polling
 
 > Record the next successful GitHub check suite on `main` in `example/widget` within two hours.
