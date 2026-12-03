@@ -1,0 +1,7 @@
+{
+  "profile": "build-summary@1",
+  "blueprint": "build@1",
+  "instruction": "State which repository and commit passed the build.",
+  "max_delay_seconds": 3600,
+  "max_runs": 10
+}

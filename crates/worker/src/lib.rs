@@ -70,6 +70,20 @@ pub struct ClaimRequest {
     pub wait_ms: u32,
 }
 
+/// Returned only by the private broker to the event's wake host after its durable ACK.
+/// A lost Fresh response must not be interpreted as permission to launch again.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WakePermit {
+    AwaitingAck,
+    AlreadyIssued,
+    Skipped,
+    Fresh {
+        profile: String,
+        instruction: String,
+    },
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AckRequest {

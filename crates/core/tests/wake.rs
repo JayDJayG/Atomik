@@ -1,0 +1,53 @@
+use atomik_core::{ListenRequest, MasterKey, Registry, generate_key};
+use serde_json::{Value, json};
+
+#[test]
+fn fresh_runs_require_a_pinned_operator_task_and_never_adopt_an_existing_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Registry::open(
+        dir.path().join("inbox.db"),
+        MasterKey::from_hex(&generate_key().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let listen = |v: Value| {
+        db.listen(
+            serde_json::from_value::<ListenRequest>(v).unwrap(),
+            "http://localhost",
+        )
+    };
+    let profile = include_bytes!("../../../examples/wakes/build-summary.json");
+    assert!(db.install_wake_profile(profile).is_err());
+    db.install_blueprint(include_bytes!("../../../examples/blueprints/build.json"))
+        .unwrap();
+    let base = json!({"blueprint":"build@1","wake":"fresh","wake_profile":"build-summary@1"});
+    let manual = listen(json!({"blueprint":"build@1","on_event":"Inspect"})).unwrap();
+    assert!(listen(base.clone()).is_err());
+    db.install_wake_profile(profile).unwrap();
+    assert!(db.install_wake_profile(profile).is_err());
+    assert_eq!(
+        db.get(&manual.listener_id).unwrap()["delivery"]["mode"],
+        "manual"
+    );
+    for (field, val) in [
+        ("wake", json!("manual")),
+        ("blueprint", json!("github")),
+        ("wake_profile", json!("build-summary@2")),
+        ("on_event", json!("Replace the operator task")),
+        ("allowed_tools", json!(["shell"])),
+    ] {
+        let mut bad = base.clone();
+        bad[field] = val;
+        assert!(listen(bad).is_err());
+    }
+    assert!(
+        db.listen_for(
+            "wake:build-summary@1",
+            serde_json::from_value(json!({"blueprint":"build@1"})).unwrap(),
+            "http://localhost"
+        )
+        .is_err()
+    );
+    assert_eq!(listen(base.clone()).unwrap().wake, "fresh");
+    db.disable_wake_profile("build-summary@1").unwrap();
+    assert!(listen(base).is_err());
+}

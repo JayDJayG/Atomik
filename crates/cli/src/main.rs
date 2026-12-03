@@ -1,3 +1,4 @@
+mod agent;
 mod gateway;
 mod mcp;
 mod outbox;
@@ -50,6 +51,29 @@ enum Command {
     Outbox {
         #[command(subcommand)]
         command: outbox::Command,
+    },
+    /// Operator: install, inspect or withdraw a tool-free fresh-run policy.
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
+    },
+    /// Agent host: run or inspect its private journal (no registry master key).
+    Agent {
+        #[command(subcommand)]
+        command: agent::Command,
+    },
+}
+
+#[derive(Subcommand)]
+enum WakeCommand {
+    /// Install an immutable profile and issue its host token once.
+    Install {
+        file: PathBuf,
+    },
+    Ls,
+    /// Permanently stop new bindings, matches and launch permits.
+    Disable {
+        profile: String,
     },
 }
 
@@ -111,6 +135,9 @@ fn public_origin() -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = Cli::parse().command;
+    if let Command::Agent { command } = command {
+        return agent::run(command).await;
+    }
     if matches!(command, Command::Keygen) {
         println!("{}", atomik_core::generate_key()?);
         return Ok(());
@@ -139,6 +166,14 @@ async fn main() -> Result<()> {
         Command::Logs { listener_id } => registry.logs(&listener_id)?,
         Command::Cancel { listener_id } => registry.cancel(&listener_id)?,
         Command::Outbox { command } => outbox::run(registry, command).await?,
+        Command::Wake { command } => match command {
+            WakeCommand::Install { file } => registry.install_wake_profile(&read_policy(file)?)?,
+            WakeCommand::Ls => registry.list_wake_profiles()?,
+            WakeCommand::Disable { profile } => {
+                registry.disable_wake_profile(&profile)?;
+                serde_json::json!({"disabled":profile})
+            }
+        },
         Command::Blueprint { command } => match command {
             BlueprintCommand::Install { file } => {
                 let bytes = read_policy(file)?;
@@ -162,7 +197,7 @@ async fn main() -> Result<()> {
             }
             WorkerCommand::Serve { port } => return worker::serve(registry, port).await,
         },
-        Command::Keygen => unreachable!(),
+        Command::Keygen | Command::Agent { .. } => unreachable!(),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

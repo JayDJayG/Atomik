@@ -5,6 +5,7 @@ mod outbox;
 mod record;
 mod registry;
 mod signed_json;
+mod wake;
 mod worker;
 
 pub use blueprint::{Blueprint, ListenRequest, WorkerSubscription};

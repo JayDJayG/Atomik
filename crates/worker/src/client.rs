@@ -126,6 +126,43 @@ impl WorkerClient {
         lease_seconds: u32,
         wait_ms: u32,
     ) -> Result<Option<Claim>, ClientError> {
+        self.claim_at("/v1/claims", lease_seconds, wait_ms).await
+    }
+
+    /// Unlike ordinary claims, this will never lease an application worker's job.
+    pub async fn claim_wake(
+        &self,
+        lease_seconds: u32,
+        wait_ms: u32,
+    ) -> Result<Option<Claim>, ClientError> {
+        self.claim_at("/v1/wakes/claims", lease_seconds, wait_ms)
+            .await
+    }
+
+    /// Request a single tool-free launch. Never retry a run on AlreadyIssued.
+    pub async fn begin_wake(&self, event_id: &str) -> Result<crate::WakePermit, ClientError> {
+        if !event_id.strip_prefix("evt_").is_some_and(|s| {
+            s.len() == 20
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }) {
+            return Err(ClientError::Invalid("invalid event ID"));
+        }
+        let (status, body) = self
+            .post(&format!("/v1/wakes/{event_id}/begin"), &(), 0)
+            .await?;
+        if status != StatusCode::OK {
+            return Err(ClientError::Status(status));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn claim_at(
+        &self,
+        path: &str,
+        lease_seconds: u32,
+        wait_ms: u32,
+    ) -> Result<Option<Claim>, ClientError> {
         if !(1..=MAX_LEASE_SECONDS).contains(&lease_seconds) || wait_ms > MAX_WAIT_MS {
             return Err(ClientError::Invalid(
                 "lease must be 1..=300s; wait must be 0..=30000ms",
@@ -133,7 +170,7 @@ impl WorkerClient {
         }
         let (status, body) = self
             .post(
-                "/v1/claims",
+                path,
                 &ClaimRequest {
                     lease_seconds,
                     wait_ms,

@@ -19,7 +19,7 @@ Start-Process inbox -ArgumentList start   # separate gateway window; Ctrl+C ther
 
 On subsequent starts, set the same database path and master key. The key is 64 hex digits; do not put it in a prompt, hook configuration, or application worker. Keep the database, SQLite sidecar files, and backups in a private directory: event payloads are **not encrypted or automatically purged**. Only the webhook gateway (`127.0.0.1:8787` by default, configurable via `PORT`) should be reachable through a tunnel or reverse proxy. For real GitHub deliveries, set `PUBLIC_BASE_URL` to that HTTPS origin **before creating the listener**.
 
-Upgrading from a manual-only registry? Stop the old gateway and MCP processes and back up the registry before restarting them with the new binary. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
+Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
 
 ## Using Atomik with GitHub Copilot CLI
 
@@ -90,6 +90,45 @@ To try the full path without real credentials or a public endpoint:
 ```shell
 cargo test --locked -p atomik-inbox --test blueprint_loopback
 ```
+
+## Wake an always-on agent
+
+Use this when a matching event should start a **fresh, tool-free** run after the chat closes. The gateway never runs Copilot. A private agent host owns the run history; the reference host is `inbox agent serve`. Existing manual listeners and ordinary application queues do not change.
+
+1. As the operator, [install the trusted source blueprint](#install-a-blueprint-for-a-trusted-service) and start the private broker (`inbox worker serve`). Install a [wake profile](examples/wakes/build-summary.json) for the approved task:
+
+   ```powershell
+   $credential = inbox wake install .\examples\wakes\build-summary.json | ConvertFrom-Json
+   inbox wake ls
+   ```
+
+   Provision `$credential.token` to the host's secret store as `ATOMIK_WAKE_TOKEN`; it is issued only once. The profile pins an installed `name@version` source and fixes the instruction. Built-in sources that issue their signing key to the caller cannot request wakes. `max_runs` (1–100) is a lifetime budget shared by the profile's listeners: a new accepted match reserves one slot, not refunded on failure. `max_delay_seconds` (1–86400) limits time **after receipt**; configure signed `freshness` on the source to reject old inputs at ingress.
+
+2. In Copilot, use `list_wake_profiles`, then call `listen` with:
+
+   ```json
+   {"blueprint":"build@1","wake":"fresh","wake_profile":"build-summary@1","ttl":"2h","max_events":1}
+   ```
+
+   Configure the sender with the returned URL. The listener cannot supply an instruction, session ID, executable, or tools. With no host online, accepted matches stay in the registry.
+
+3. On the broker's machine, run the host under a dedicated OS identity with a private state directory, **not** the operator's shell, master key, source keys, or registry filesystem access. Supply `ATOMIK_WAKE_TOKEN` and `ATOMIK_COPILOT_TOKEN` (a dedicated credential authorized for Copilot CLI) through its secret store. Use a trusted standalone Copilot CLI supporting `--available-tools` and `--excluded-tools` together (see `copilot help permissions`).
+
+   ```powershell
+   $journal = Join-Path $env:LOCALAPPDATA 'AtomikAgent\runs.db'
+   New-Item -ItemType Directory -Force (Split-Path -Parent $journal) | Out-Null
+   inbox agent serve --journal $journal --copilot (Get-Command copilot.exe -CommandType Application).Source
+   ```
+
+   Supervise that command with your service manager and reuse the **same journal** on restart. The runner starts one fresh process at a time in an empty temporary home with session sync off; it does not load the operator's Copilot configuration. It includes and excludes the same tool set so no tools are available. It passes only the fixed instruction and projected JSON as a prompt (visible to local process monitors), not source headers or worker credentials. Each run has a two-minute timeout, an 8 KiB output limit and the CLI's minimum session credit limit of 30 (a soft cap, not a charge per event). `--once` attempts one cycle without waiting for new work.
+
+Inspect the result on the host: `inbox agent show --journal $journal <event_id>`. Output is **untrusted** and is not published. `acknowledged` in the operator registry means *durably handed off*, not *run succeeded*. Protect both databases and backups: neither events nor summaries are automatically purged.
+
+Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute path and run `cargo test --locked -p atomik-inbox --bin inbox real_cli_exposes_no_tools -- --ignored`. This checks the tools the CLI actually sends to a loopback model double, without using a GitHub account or model credits.
+
+**Use an existing agent service instead:** on the private broker, use `WorkerClient::claim_wake` (`POST /v1/wakes/claims`, same body as `/v1/claims`), save one pending job keyed by `event_id`, then ACK. Immediately before execution, call `begin_wake` (`POST /v1/wakes/{event_id}/begin`). Only `fresh` authorizes one tool-free run with the returned `instruction`; use `record.data` as untrusted input. `awaiting_ack` means finish the durable handoff first; `skipped` means stale or revoked; `already_issued` means a launch may have happened. Reconcile an unknown outcome rather than launching again. This is not an exactly-once execution guarantee.
+
+`inbox wake disable build-summary@1` permanently stops new bindings, matches and launch permits. Disabling the source blueprint also prevents new permits. An already issued permit is in flight and cannot be recalled. Listener expiry or cancellation stops *new intake*, not an already accepted event. To change the task or renew the budget, install a new version and explicitly bind a new listener.
 
 ## Delivering events to an application worker
 
@@ -167,7 +206,7 @@ Atomic replies cover Atomik's own registry only. If your application must commit
 
 ## MVP scope
 
-The [architecture brief](AGENT_EVENT_INBOX_ARCHITECTURE.md) and its [assumption review](AGENT_EVENT_INBOX_ARCHITECTURE.md#19-assumption-review) describe the remaining work, including scoped Copilot wake-ups, Stripe, OAuth callbacks, and retention. A hosted multi-tenant service, non-HTTP sources, and agent-written server code are outside the MVP.
+The [architecture brief](AGENT_EVENT_INBOX_ARCHITECTURE.md) and its [assumption review](AGENT_EVENT_INBOX_ARCHITECTURE.md#19-assumption-review) describe the remaining work, including session resumption, nonempty tool grants, Stripe, OAuth callbacks, and retention. A hosted multi-tenant service, non-HTTP sources, and agent-written server code are outside the MVP.
 
 **Does Atomik use MCP Events?** Not in the proposed MVP. A provider webhook goes **from GitHub or Stripe to Atomik**. The official [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview) would deliver an occurrence **from Atomik to a subscribing MCP client**; that client decides how to wake its agent. Events could be an alternative to the CLI adapter for compatible clients, not a replacement for verifying incoming webhooks.
 

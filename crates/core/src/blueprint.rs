@@ -80,11 +80,12 @@ pub struct Params {
     pub events: Vec<String>,
 }
 
-#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Wake {
     #[default]
     Manual,
+    Fresh,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -96,12 +97,16 @@ pub struct ListenRequest {
     pub params: Params,
     /// GitHub named fields or simple $.field.path equality for generic webhooks.
     pub filter: Option<BTreeMap<String, Value>>,
-    /// Original task instruction. Stored, not executed.
+    /// Manual inspection note. For fresh runs omit this: the profile fixes the instruction.
+    #[serde(default)]
     pub on_event: String,
-    /// Only manual retrieval is implemented. No Copilot process is launched.
+    /// Manual inspection (default), or fresh on an explicitly approved agent host.
     #[serde(default)]
     pub wake: Wake,
-    /// Must be empty until unattended tool policies are implemented.
+    /// Exact operator-installed wake profile, required only for fresh runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_profile: Option<String>,
+    /// Must be empty. Fresh v1 runs have no tools.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     /// Duration such as 15m, 2h, or 7d. Default 1h; range 1m through 7d.
@@ -132,18 +137,40 @@ impl From<WorkerSubscription> for ListenRequest {
             max_events: s.max_events,
             on_event: String::new(),
             wake: Wake::Manual,
+            wake_profile: None,
             allowed_tools: vec![],
         }
     }
 }
 
 impl ListenRequest {
-    pub(crate) fn validate_manual(&self) -> Result<()> {
-        if self.on_event.trim().is_empty() || self.on_event.len() > 4096 {
-            return Err(Error::Invalid("on_event must contain 1 to 4096 bytes"));
-        }
+    pub(crate) fn validate_wake(&self) -> Result<()> {
         if !self.allowed_tools.is_empty() {
-            return Err(Error::Invalid("manual listeners cannot grant tools"));
+            return Err(Error::Invalid("listeners cannot grant tools"));
+        }
+        match self.wake {
+            Wake::Manual
+                if self.wake_profile.is_some()
+                    || self.on_event.trim().is_empty()
+                    || self.on_event.len() > 4096 =>
+            {
+                return Err(Error::Invalid(
+                    "manual listeners need on_event (1..4096 bytes) and no wake_profile",
+                ));
+            }
+            Wake::Fresh
+                if !self.on_event.is_empty()
+                    || !self
+                        .wake_profile
+                        .as_deref()
+                        .is_some_and(manifest::valid_reference)
+                    || !matches!(self.blueprint, Blueprint::Installed(_)) =>
+            {
+                return Err(Error::Invalid(
+                    "fresh requires an installed blueprint, a pinned wake_profile and no caller instruction",
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }

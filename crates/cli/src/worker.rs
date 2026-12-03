@@ -33,8 +33,28 @@ async fn claim(
     headers: HeaderMap,
     Json(args): Json<ClaimRequest>,
 ) -> Result<Response, ApiError> {
+    claim_from(registry, headers, args, false).await
+}
+
+async fn wake_claim(
+    State(registry): State<Registry>,
+    headers: HeaderMap,
+    Json(args): Json<ClaimRequest>,
+) -> Result<Response, ApiError> {
+    claim_from(registry, headers, args, true).await
+}
+
+async fn claim_from(
+    registry: Registry,
+    headers: HeaderMap,
+    args: ClaimRequest,
+    wake_only: bool,
+) -> Result<Response, ApiError> {
     let token = credential(&headers).map_err(failure)?;
     let queue = Arc::new(blocking(move || registry.authorize_worker(&token)).await?);
+    if wake_only && !queue.is_wake_host() {
+        return Err(failure(Error::WorkerUnauthorized));
+    }
     if args.wait_ms > MAX_WAIT_MS || !(1..=MAX_LEASE_SECONDS).contains(&args.lease_seconds) {
         return Err(failure(Error::Invalid(
             "lease must be 1..=300s; wait must be 0..=30000ms",
@@ -53,6 +73,16 @@ async fn claim(
         // The gateway may be a separate process. SQLite is the shared source of truth.
         sleep_until(deadline.min(now + Duration::from_millis(200))).await;
     }
+}
+
+async fn begin_wake(
+    State(db): State<Registry>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let token = credential(&headers).map_err(failure)?;
+    let permit = blocking(move || db.authorize_worker(&token)?.begin_wake(&id)).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(permit)).into_response())
 }
 
 async fn ack(
@@ -109,6 +139,8 @@ pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/v1/claims", post(claim))
         .route("/v1/acks", post(ack))
+        .route("/v1/wakes/claims", post(wake_claim))
+        .route("/v1/wakes/{id}/begin", post(begin_wake))
         .layer(DefaultBodyLimit::max(2048))
         .merge(
             Router::new()

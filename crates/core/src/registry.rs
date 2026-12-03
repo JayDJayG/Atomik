@@ -35,11 +35,15 @@ pub struct Created {
 pub enum DeliveryTarget {
     Manual,
     Worker { consumer: String },
+    Fresh { profile: String },
 }
 
 impl From<Option<String>> for DeliveryTarget {
     fn from(consumer: Option<String>) -> Self {
         match consumer {
+            Some(consumer) if consumer.starts_with(crate::wake::PREFIX) => Self::Fresh {
+                profile: consumer[crate::wake::PREFIX.len()..].to_owned(),
+            },
             Some(consumer) => Self::Worker { consumer },
             None => Self::Manual,
         }
@@ -107,7 +111,7 @@ impl Registry {
                     [registry.key.registry_tag().as_slice()],
                 )?;
             }
-            1..=4 => {
+            1..=5 => {
                 let tag: Vec<u8> =
                     tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
                 if tag.as_slice() != registry.key.registry_tag() {
@@ -127,6 +131,9 @@ impl Registry {
         if version < 4 {
             tx.execute_batch(include_str!("outbox_v4.sql"))?;
         }
+        if version < 5 {
+            tx.execute_batch(include_str!("wake_v5.sql"))?;
+        }
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         Ok(registry)
@@ -140,7 +147,7 @@ impl Registry {
     }
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
-        request.validate_manual()?;
+        request.validate_wake()?;
         self.register(request, origin, None)
     }
 
@@ -150,6 +157,11 @@ impl Registry {
         source: WorkerSubscription,
         origin: &str,
     ) -> Result<Created> {
+        if consumer.starts_with(crate::wake::PREFIX) {
+            return Err(Error::Invalid(
+                "use a fresh listener to bind a wake profile",
+            ));
+        }
         self.register(source.into(), origin, Some(consumer))
     }
 
@@ -170,6 +182,14 @@ impl Registry {
             return Err(Error::Invalid("blueprint version has been disabled"));
         }
         let ttl = request.validate_source(installed.as_ref())?;
+        let fresh = if let (Some(profile), Blueprint::Installed(reference)) =
+            (&request.wake_profile, &request.blueprint)
+        {
+            Some(crate::wake::binding(&tx, profile, reference)?)
+        } else {
+            None
+        };
+        let consumer = fresh.as_deref().or(consumer);
         if let Some(name) = consumer
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM consumers WHERE name=?1)",
@@ -194,7 +214,7 @@ impl Registry {
             url: format!("{origin}/l/{id}"),
             listener_id: id,
             expires_at,
-            wake: "manual",
+            wake: if fresh.is_some() { "fresh" } else { "manual" },
             delivery: consumer.map(str::to_owned).into(),
             setup_hint: request.blueprint.setup_hint(),
         })
@@ -442,6 +462,11 @@ impl Registry {
                 .transpose()?;
             (summary, projection, payload.to_string())
         };
+        if let Some(profile) = &request.wake_profile
+            && tx.execute("UPDATE wake_profiles SET remaining=remaining-1 WHERE reference=?1 AND disabled=0 AND remaining>0", [profile])? == 0 {
+            tx.commit()?;
+            return Err(Error::Gone);
+        }
         let event_id = crypto::new_id("evt")?;
         let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)
             VALUES (?1,?2,?3,?4,?5) RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',received_at,'unixepoch')",
