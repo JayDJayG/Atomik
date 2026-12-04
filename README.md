@@ -26,13 +26,13 @@ Run `inbox dashboard` with your existing registry configured, then open the priv
 
 ## Try it locally
 
-From the checkout with Rust and Cargo installed:
+Download and verify the [prebuilt executable](GETTING_STARTED.md#1-try-it-without-an-account), then:
 
 ```shell
-cargo test --locked -p atomik-inbox --test github_loopback -- --nocapture
+inbox demo
 ```
 
-Look for `get_listener: one held event for commit` followed by the commit SHA. The demo uses a mock GitHub sender and temporary registry; no account, public URL, or model credentials are needed.
+Inspect the held event for issue #42 in the terminal or private dashboard. The demo uses a signed mock GitHub delivery and temporary registry; no account, tunnel, model credentials, Git, or Rust needed.
 
 For a real delivery, [start the gateway](USAGE.md#start-the-gateway) and [connect Copilot CLI](USAGE.md#using-atomik-with-github-copilot-cli).
 

@@ -1,5 +1,6 @@
 mod agent;
 mod dashboard;
+mod demo;
 pub mod doctor;
 mod gateway;
 mod mcp;
@@ -27,6 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Catch a real signed local fixture in an isolated temporary registry. No credentials needed.
+    Demo {
+        /// Print the receipt and exit without starting the private inspection dashboard.
+        #[arg(long)]
+        once: bool,
+    },
     /// Run the webhook gateway on loopback.
     Start {
         /// In the gateway service environment, check installed source signing keys and exit.
@@ -171,6 +178,9 @@ fn parse_public_origin(configured: &str) -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = Cli::parse().command;
+    if let Command::Demo { once } = command {
+        return demo::run(once).await;
+    }
     if let Command::Agent { command } = command {
         return agent::run(command).await;
     }
@@ -293,6 +303,7 @@ async fn main() -> Result<()> {
             WorkerCommand::Serve { port } => return worker::serve(registry, port).await,
         },
         Command::Keygen
+        | Command::Demo { .. }
         | Command::Doctor { .. }
         | Command::Agent { .. }
         | Command::Dashboard { .. } => unreachable!(),

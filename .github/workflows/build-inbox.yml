@@ -1,0 +1,126 @@
+name: Build inbox archives
+
+'on':
+  push:
+    branches: [fix/setup-experience]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Test, build and smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: macos-arm64
+            runner: macos-15 # Standard arm64 image; macos-15-intel is x64.
+            target: aarch64-apple-darwin
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require native runner and Rust host
+        shell: pwsh
+        run: |
+          $runner = "$env:RUNNER_OS-$env:RUNNER_ARCH".ToLowerInvariant()
+          $rust = rustc -vV
+          if ($runner -cne $env:PLATFORM -or $rust -notcontains "host: $env:CARGO_BUILD_TARGET") {
+            throw "Expected $env:PLATFORM / $env:CARGO_BUILD_TARGET; got $runner / $rust"
+          }
+
+      - name: Run native tests
+        shell: bash
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p atomik-worker --no-default-features
+          node --test crates/cli/tests/dashboard.test.mjs
+
+      - name: Build release inbox
+        run: cargo build --locked --release -p atomik-inbox --bin inbox
+
+      - name: Package and run the archived executable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'atomik-inbox').version
+          if (!$version) { throw 'Missing atomik-inbox package version' }
+          $release = Join-Path $meta.target_directory "$env:CARGO_BUILD_TARGET/release"
+          $dist = New-Item -ItemType Directory -Path target/dist
+          $smoke = New-Item -ItemType Directory -Path target/archive-smoke
+          $exe, $ext = if ($IsWindows) { 'inbox.exe', 'zip' } else { 'inbox', 'tar.gz' }
+          $archive = Join-Path $dist.FullName "inbox-v$version-$env:PLATFORM.$ext"
+          # Windows ships bsdtar (ZIP); both Unix tar implementations preserve the executable mode.
+          $tar = if ($IsWindows) { "$env:SystemRoot\System32\tar.exe" } else { 'tar' }
+          & $tar -caf $archive -C $release $exe -C $PWD.Path LICENSE
+          Set-Location $smoke.FullName
+          & $tar -xf $archive
+          $actual = & "./$exe" --version
+          if ($actual -cne "inbox $version") { throw "Unexpected packaged version: $actual" }
+          $receipt = & "./$exe" demo --once | ConvertFrom-Json
+          if ($receipt.events[0].untrusted_summary.issue_number -ne 42 -or $receipt.status -ne 'fulfilled') {
+            throw 'The packaged demo did not record issue #42'
+          }
+          Write-Host "$archive -> $actual"
+
+      # Only the smoke-tested archive crosses jobs, not a complete distribution artifact.
+      - name: Stage archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staged-${{ matrix.platform }}
+          path: target/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+
+  artifacts:
+    name: Assemble artifact (${{ matrix.platform }})
+    needs: native
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        platform: [windows-x64, linux-x64, macos-arm64]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staged-${{ matrix.platform }}
+          path: dist
+
+      - name: Checksum the distribution archive, not the Actions wrapper
+        id: checksum
+        shell: bash
+        working-directory: dist
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          ext=tar.gz
+          if [[ $PLATFORM == windows-x64 ]]; then ext=zip; fi
+          shopt -s failglob
+          files=(inbox-v*-"$PLATFORM.$ext")
+          [[ ${#files[@]} == 1 ]]
+          archive=${files[0]}
+          sha256sum "$archive" > "$archive.sha256"
+          echo "name=${archive%."$ext"}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.checksum.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true

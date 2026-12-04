@@ -6,21 +6,31 @@ The **gateway** (`inbox start`) stays online to receive webhooks. A **listener**
 
 ## 1. Try it without an account
 
-You'll need Git, [stable Rust and Cargo](https://rustup.rs/), and a C build toolchain (on Windows, the Visual Studio C++ Build Tools). SQLite is bundled; there's no database server to install. From a terminal:
+Download the archive for your operating system and CPU from the [Atomik release](https://github.com/JayDJayG/Atomik/releases/latest), along with its SHA-256 checksum. On Windows run `Get-FileHash <archive> -Algorithm SHA256`; on macOS run `shasum -a 256 <archive>`; on Linux run `sha256sum <archive>`. Compare the complete digest to the checksum **before** extracting. Put `inbox.exe` (Windows) or `inbox` (Linux/macOS) on `PATH`. You do not need Git, Rust, an account, a public URL, or a database server.
+
+```shell
+inbox --version
+inbox demo
+```
+
+The demo signs a local GitHub Issues fixture, delivers it over loopback, and prints its saved receipt. In an interactive terminal it then prints a private dashboard link. Inspect issue #42 and press Ctrl+C in the terminal to close the dashboard and discard the temporary demo registry. `inbox demo --once` prints the receipt and exits. Neither path uses your live registry or credentials.
+
+**Building from source instead?** Install Git, [stable Rust and Cargo](https://rustup.rs/), and a C toolchain (on Windows, the Visual Studio C++ Build Tools). SQLite is bundled.
 
 ```shell
 git clone https://github.com/JayDJayG/Atomik.git
 cd Atomik
-cargo test --locked -p atomik-inbox --test github_loopback github_check_suite_over_loopback -- --nocapture
+cargo install --locked --path ./crates/cli
+inbox demo
 ```
 
-This plays both sides on your machine: a mock GitHub sends check results, and an MCP client asks Atomik what it received. Look for `get_listener: one held event for commit` followed by a commit SHA. The failed check didn't match; the successful one did. The demo removes its temporary database when it finishes. If you only wanted to see how Atomik works, you can stop here.
+If you only wanted to see how Atomik works, you can stop here.
 
 ## 2. Start your own gateway
 
 Before starting the listener's clock, confirm that **Issues** is enabled on a test repository and you can open **Settings > Webhooks > Add webhook**. Being able to open an issue doesn't by itself grant webhook management. If you lack access, ask a repository administrator to do the registration or use a repository you administer. The agent route also needs a signed-in [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli); there's a CLI-only route below.
 
-From the checkout, run `cargo install --locked --path ./crates/cli`. The installed command is **`inbox`**, not `atomik`. Check with `inbox --version`. If it isn't found, put Cargo's bin directory (normally `.cargo/bin` under your home directory) on `PATH`.
+Use the **`inbox`** executable from step 1. If your source-built command isn't found, put Cargo's bin directory (normally `.cargo/bin` under your home directory) on `PATH`.
 
 For a **new registry only**, run `inbox keygen` in a private terminal and save the result in your password manager. On every restart, use the **same key and database path**. The master key belongs to local Atomik processes, not to GitHub, a worker, or a chat prompt. Keep the registry directory and backups private: stored events are not encrypted or automatically purged.
 
