@@ -62,7 +62,7 @@ async fn run<T: Serialize + Send + 'static>(
 #[tool_router]
 impl Inbox {
     #[tool(
-        description = "Create a short-lived listener. Default manual: supply on_event and inspect with get_listener. For a tool-free fresh run, select an operator-approved wake_profile and its exact installed blueprint; omit on_event. Only built-ins return a listener secret."
+        description = "Create a short-lived listener. Manual: supply on_event and inspect with get_listener. For a fresh run, select an approved wake_profile and its exact installed blueprint; omit on_event. Give the human the ID, URL, expires_at and setup_hint. Never run the operator's private handoff command or ask for its output."
     )]
     async fn listen(
         &self,

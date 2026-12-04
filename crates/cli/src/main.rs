@@ -5,7 +5,12 @@ mod mcp;
 mod outbox;
 mod worker;
 
-use std::{env, fs::File, io::Read, path::PathBuf};
+use std::{
+    env,
+    fs::File,
+    io::{IsTerminal, Read},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, bail};
 use atomik_core::{MasterKey, Registry};
@@ -43,6 +48,13 @@ enum Command {
     },
     /// Inspect a listener and its last ten verified, matched events.
     Show { listener_id: String },
+    /// Operator only: reveal an active built-in listener's signing key in a private terminal.
+    Setup {
+        listener_id: String,
+        /// Explicitly allow a private local provisioning process to capture the credential.
+        #[arg(long)]
+        allow_redirect: bool,
+    },
     /// Inspect the last 100 audit records for a listener.
     Logs { listener_id: String },
     /// Stop accepting new events for a listener.
@@ -183,6 +195,17 @@ async fn main() -> Result<()> {
         Command::Mcp => return mcp::serve(registry, public_origin()?).await,
         Command::Ls { active, .. } => registry.list(!active)?,
         Command::Show { listener_id } => registry.get(&listener_id)?,
+        Command::Setup {
+            listener_id,
+            allow_redirect,
+        } => {
+            if !std::io::stdout().is_terminal() && !allow_redirect {
+                bail!(
+                    "use `inbox setup <listener_id>` in a private operator terminal; refusing redirected credential output"
+                );
+            }
+            serde_json::json!({"listener_id":listener_id,"secret":registry.setup_secret(&listener_id)?})
+        }
         Command::Logs { listener_id } => registry.logs(&listener_id)?,
         Command::Cancel { listener_id } => registry.cancel(&listener_id)?,
         Command::Outbox { command } => outbox::run(registry, command).await?,

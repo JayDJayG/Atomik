@@ -46,7 +46,8 @@ async fn dashboard_is_read_only_session_scoped_and_rejects_cross_origin_requests
         "http://localhost",
     )?;
     let body = br#"{"private_payload":"not-for-the-dashboard"}"#;
-    let mut mac = Hmac::<Sha256>::new_from_slice(listener.secret.as_deref().unwrap().as_bytes())?;
+    let operator_key = db.setup_secret(&listener.listener_id)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(operator_key.as_bytes())?;
     mac.update(body);
     let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
     let Delivery::Accepted { event_id } = db.deliver(
@@ -129,7 +130,7 @@ async fn dashboard_is_read_only_session_scoped_and_rejects_cross_origin_requests
         let detail = response.text().await?;
         assert!(detail.contains(&event_id));
         assert!(!detail.contains("not-for-the-dashboard"));
-        assert!(!detail.contains(listener.secret.as_deref().unwrap()));
+        assert!(!detail.contains(&operator_key));
         assert!(!detail.contains(&key));
         assert_eq!(
             client

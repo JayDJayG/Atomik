@@ -417,7 +417,9 @@ impl Registry {
         let b = Blueprint::try_from(reference)?;
         let db = self.connect()?;
         let Some(m) = resolve(&db, &b)? else {
-            return Ok(json!({"blueprint": b, "builtin":true, "setup_hint":b.setup_hint()}));
+            return Ok(
+                json!({"blueprint": b, "builtin":true, "setup_hint":b.agent_setup_hint("<listener-id>")}),
+            );
         };
         Ok(
             json!({"blueprint":m.reference(), "enabled":!disabled(&db, &m.reference())?, "events":m.allowed_events(),"fields":m.public_fields()}),

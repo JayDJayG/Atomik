@@ -39,7 +39,7 @@ fn listener_filters_distinguish_a_final_match_from_a_timeout() -> atomik_core::R
             .unwrap(),
             "http://localhost",
         )?;
-        let signature = sign(listener.secret.as_deref().unwrap(), b"{}");
+        let signature = sign(&db.setup_secret(&listener.listener_id)?, b"{}");
         assert!(matches!(
             db.deliver(
                 &listener.listener_id,

@@ -65,7 +65,7 @@ impl MockGitHub<'_> {
     }
 }
 
-async fn exercise(peer: &Peer<RoleClient>, origin: &str) -> Result<()> {
+async fn exercise(peer: &Peer<RoleClient>, origin: &str, dir: &Path, key: &str) -> Result<()> {
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     let listener = tool(peer, "listen", object!({
         "blueprint": "github", "params": {"events": ["check_suite"]},
@@ -80,9 +80,23 @@ async fn exercise(peer: &Peer<RoleClient>, origin: &str) -> Result<()> {
         url == format!("{origin}/l/{id}"),
         "listener did not advertise its local gateway"
     );
+    ensure!(
+        listener.get("secret").is_none(),
+        "credential in MCP receipt"
+    );
+    let refused = inbox(dir, key).args(["setup", id]).output().await?;
+    ensure!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "unexpected piped credential"
+    );
+    let handoff = operator(
+        inbox(dir, key).args(["setup", id, "--allow-redirect"]),
+        None,
+    )
+    .await?;
     let github = MockGitHub {
         url,
-        secret: listener["secret"]
+        secret: handoff["secret"]
             .as_str()
             .context("missing signing secret")?,
     };
@@ -156,7 +170,7 @@ async fn github_check_suite_over_loopback() -> Result<()> {
         let mut cmd = inbox(dir.path(), &key);
         cmd.arg("mcp").env("PUBLIC_BASE_URL", &origin);
         let mut client = ().serve(TokioChildProcess::new(cmd)?).await?;
-        let result = exercise(&client, &origin).await;
+        let result = exercise(&client, &origin, dir.path(), &key).await;
         client.close().await?;
         result
     })

@@ -28,19 +28,59 @@ fn sign(key: &str, body: &[u8]) -> String {
 }
 
 #[test]
+fn builtin_agent_receipts_and_discovery_do_not_disclose_credentials() {
+    let dir = tempdir().unwrap();
+    let key = generate_key().unwrap();
+    let db = open(&dir.path().join("inbox.db"), &key);
+    let other = open(&dir.path().join("other.db"), &key);
+    for (blueprint, events) in [("github", json!(["push"])), ("webhook", json!([]))] {
+        let listener = db
+            .listen(
+                request(
+                    json!({"blueprint":blueprint,"params":{"events":events},"on_event":"Inspect"}),
+                ),
+                "http://localhost",
+            )
+            .unwrap();
+        let id = &listener.listener_id;
+        // Even a well-formed ID and the same master key aren't enough without the row.
+        assert!(matches!(other.setup_secret(id), Err(Error::NotFound)));
+        let secret = db.setup_secret(id).unwrap();
+        let receipt = serde_json::to_value(&listener).unwrap();
+        assert!(receipt.get("secret").is_none());
+        let hint = receipt["setup_hint"].as_str().unwrap();
+        assert!(hint.contains(&format!("inbox setup {id}")));
+        assert!(hint.contains("human") && hint.contains("private"));
+        for output in [
+            receipt,
+            db.list(false).unwrap(),
+            db.get(id).unwrap(),
+            db.describe_blueprint(blueprint.into()).unwrap(),
+        ] {
+            let text = output.to_string();
+            assert!(!text.contains(&secret) && !text.contains("whsec_") && !text.contains(&key));
+        }
+    }
+}
+
+#[test]
 fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     let key = generate_key().unwrap();
     let db = open(&path, &key);
-    let listener = db.listen(request(json!({
+    db.listen(request(json!({
         "blueprint":"github", "params":{"events":["check_suite"]}, "on_event":"Report CI result.",
         "filter":{"repository":"acme/widget","branch":"main","conclusion":"success","action":"completed"}
     })), "http://localhost:8787").unwrap();
-    let id = &listener.listener_id;
+    // Lost receipt: rediscover the ID without it and configure the sender after restart.
+    drop(db);
+    let db = open(&path, &key);
+    let active = db.list(false).unwrap();
+    let id = active["listeners"][0]["listener_id"].as_str().unwrap();
     let body = br#"{ "repository":{"full_name":"acme/widget"}, "action":"completed", "check_suite":{"head_branch":"main","conclusion":"success"} }"#;
-    let secret = listener.secret.as_deref().unwrap();
-    let signature = sign(secret, body);
+    let secret = db.setup_secret(id).unwrap();
+    let signature = sign(&secret, body);
     let headers = |name| DeliveryHeaders {
         github_signature: Some(&signature),
         github_event: Some(name),
@@ -63,6 +103,7 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() 
     drop(db);
 
     let db = open(&path, &key);
+    assert!(matches!(db.setup_secret(id), Err(Error::Gone)));
     // A known delivery key must not reveal the original receipt without a valid signature.
     assert!(matches!(
         db.deliver(id, headers("check_suite"), b"{}"),
@@ -85,8 +126,8 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() 
         result["events"][0]["untrusted_payload"]["action"],
         "completed"
     );
-    assert!(!result.to_string().contains(secret));
-    assert!(!db.logs(id).unwrap().to_string().contains(secret));
+    assert!(!result.to_string().contains(&secret));
+    assert!(!db.logs(id).unwrap().to_string().contains(&secret));
     assert!(
         Registry::open(
             &path,
@@ -107,6 +148,7 @@ fn competing_matches_cannot_consume_the_same_last_slot() {
         )
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
+    let secret = db.setup_secret(&listener.listener_id).unwrap();
     let accepted: usize = thread::scope(|s| {
         let workers: Vec<_> = ["one", "two"]
             .into_iter()
@@ -114,7 +156,7 @@ fn competing_matches_cannot_consume_the_same_last_slot() {
                 let barrier = barrier.clone();
                 let db = &db;
                 let id = &listener.listener_id;
-                let sig = sign(listener.secret.as_deref().unwrap(), b"{}");
+                let sig = sign(&secret, b"{}");
                 s.spawn(move || {
                     barrier.wait();
                     match db.deliver(
@@ -151,11 +193,12 @@ fn a_failed_job_insert_never_leaves_an_accepted_event() {
     let path = dir.path().join("inbox.db");
     let db = open(&path, &generate_key().unwrap());
     let l = db.listen(request(json!({"blueprint":"webhook","on_event":"Record","filter":{"$.data.status":"paid"}})), "http://localhost").unwrap();
+    let secret = db.setup_secret(&l.listener_id).unwrap();
     let post = |body: &[u8]| {
         db.deliver(
             &l.listener_id,
             DeliveryHeaders {
-                signature: Some(&sign(l.secret.as_deref().unwrap(), body)),
+                signature: Some(&sign(&secret, body)),
                 ..Default::default()
             },
             body,
@@ -202,6 +245,12 @@ fn unsupported_grants_and_wakes_are_not_silently_downgraded() {
         .listen(request(args.clone()), "http://localhost")
         .unwrap();
     let cancelled = db.listen(request(args), "http://localhost").unwrap();
+    let signed = [&expired, &cancelled].map(|l| {
+        (
+            &l.listener_id,
+            sign(&db.setup_secret(&l.listener_id).unwrap(), b"{}"),
+        )
+    });
     let conn = Connection::open(path).unwrap();
     conn.execute(
         "UPDATE listeners SET expires_at=unixepoch()-1 WHERE id=?1",
@@ -212,12 +261,13 @@ fn unsupported_grants_and_wakes_are_not_silently_downgraded() {
         db.cancel(&cancelled.listener_id).unwrap()["status"],
         "cancelled"
     );
-    for l in [expired, cancelled] {
+    for (id, signature) in signed {
+        assert!(matches!(db.setup_secret(id), Err(Error::Gone)));
         assert!(matches!(
             db.deliver(
-                &l.listener_id,
+                id,
                 DeliveryHeaders {
-                    signature: Some(&sign(l.secret.as_deref().unwrap(), b"{}")),
+                    signature: Some(&signature),
                     ..Default::default()
                 },
                 b"{}"
@@ -254,6 +304,15 @@ fn only_operator_bound_webhooks_produce_worker_records() {
         .is_err()
     );
     let listener = db.listen_for("recorder", source(), origin).unwrap();
+    let worker_receipt = serde_json::to_value(&listener).unwrap();
+    assert!(
+        worker_receipt["secret"].as_str()
+            == Some(db.setup_secret(&listener.listener_id).unwrap().as_str())
+    );
+    assert_eq!(
+        worker_receipt["delivery"],
+        json!({"mode":"worker","consumer":"recorder"})
+    );
 
     // An already-running v1 gateway would try to create a held job here.
     let mut legacy = Connection::open(path).unwrap();
@@ -315,11 +374,12 @@ fn inspection_and_ingress_enforce_separate_byte_limits() {
         let note = "\u{00e9}".repeat(n / 2) + &"x".repeat(n % 2);
         serde_json::to_vec(&json!({"note":note})).unwrap()
     };
+    let secret = db.setup_secret(&l.listener_id).unwrap();
     let post = |body: &[u8]| {
         db.deliver(
             &l.listener_id,
             DeliveryHeaders {
-                signature: Some(&sign(l.secret.as_deref().unwrap(), body)),
+                signature: Some(&sign(&secret, body)),
                 ..Default::default()
             },
             body,

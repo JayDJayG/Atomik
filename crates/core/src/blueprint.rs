@@ -40,6 +40,20 @@ impl From<Blueprint> for String {
 }
 
 impl Blueprint {
+    pub(crate) fn is_builtin(&self) -> bool {
+        matches!(self, Self::Webhook | Self::Github)
+    }
+
+    pub(crate) fn agent_setup_hint(&self, id: &str) -> String {
+        if self.is_builtin() {
+            format!(
+                "Ask the human operator to run `inbox setup {id}` in a private terminal to configure the sender. Do not share its output with the agent."
+            )
+        } else {
+            self.setup_hint().to_owned()
+        }
+    }
+
     pub fn setup_hint(&self) -> &'static str {
         match self {
             Self::Webhook => {

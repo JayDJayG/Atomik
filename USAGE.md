@@ -53,7 +53,7 @@ copilot
 
 The single quotes keep the [Copilot environment references](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) literal in its configuration. Set those variables in the launching shell on each start. Copilot starts `inbox mcp`, not the gateway or worker service.
 
-In Copilot, check `/mcp` for `atomik`, then ask: *“Use Atomik to record one successful check suite on `main` for `example/widget` over the next two hours.”* Register the returned URL and **listener** secret in GitHub under **Settings → Webhooks**, with `application/json` and **Check suites** selected. Later, ask Copilot to `get_listener` by ID, or use `inbox show <listener_id>` from the configured shell. Expired and consumed listeners appear in `inbox ls --all`.
+In Copilot, check `/mcp` for `atomik`, then ask: *“Use Atomik to record one successful check suite on `main` for `example/widget` over the next two hours.”* The agent gives you the URL, listener ID and expiry. Obtain the **listener** secret with `inbox setup <listener_id>` in a private terminal. Register it directly in GitHub under **Settings → Webhooks** with the URL, `application/json`, and **Check suites**. Do not copy the command's output into chat, screenshots, logs or shell history. It refuses redirection by default; `--allow-redirect` is for trusted private provisioning only. Later, ask Copilot to `get_listener` by ID, or use `inbox show <listener_id>`. Inactive listeners remain available through `inbox ls --all`.
 
 ### Example: record successful CI
 
@@ -74,7 +74,7 @@ Arguments to the `listen` tool:
 
 Atomik verifies `X-Hub-Signature-256` over the exact request bytes and uses `X-GitHub-Delivery` to deduplicate. A match commits the event, held job, and listener count to SQLite **before** returning `202`. An authenticated retry of the same accepted delivery returns `200`, even after the one-shot listener is consumed; a new signed delivery then gets `410`. `get_listener` returns the last ten matches, including a bounded GitHub summary. Full payloads over 4 KiB are omitted from tool output. All event content is untrusted data.
 
-For a generic sender, set `blueprint` to `webhook`, omit `params.events`, and optionally filter by scalar equality, e.g. `{"$.data.status":"paid"}`. POST JSON with `X-Signature-256: sha256=<hex HMAC-SHA256>` using the returned listener secret as the UTF-8 key. Send `X-Idempotency-Key` if the sender retries. Ingress caps each body at 256 KiB and each listener at 30 requests per minute.
+For a generic sender, set `blueprint` to `webhook`, omit `params.events`, and optionally filter by scalar equality, e.g. `{"$.data.status":"paid"}`. POST JSON with `X-Signature-256: sha256=<hex HMAC-SHA256>` using the listener secret from private operator setup as the UTF-8 key. Send `X-Idempotency-Key` if the sender retries. Ingress caps each body at 256 KiB and each listener at 30 requests per minute.
 
 ## Install a blueprint for a trusted service
 

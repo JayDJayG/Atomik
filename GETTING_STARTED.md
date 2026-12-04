@@ -115,7 +115,7 @@ Check `/mcp` for `atomik`. MCP (Model Context Protocol) is how the agent calls A
 }
 ```
 
-Give the human the `listener_id`, `url`, and `expires_at`. Point them to the `secret` in the local `listen` tool result for GitHub's **Secret** field; don't repeat it in chat or logs. Then end the turn. `on_event` is a note for later inspection, not an instruction the gateway executes. Don't poll GitHub or create a second listener while waiting.
+Give the human the `listener_id`, `url`, `expires_at`, and setup hint. **Human step:** in your private operator terminal, run `inbox setup <listener_id>` with the actual ID. Copy its `secret` directly to GitHub's **Secret** field. You can repeat this for an active built-in listener. The MCP result contains no signing credential. The agent must not run this command or ask for its output. End the turn; don't poll GitHub or create a second listener. `on_event` is a note for later inspection, not an instruction the gateway executes.
 
 ### Without an agent
 

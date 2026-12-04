@@ -21,6 +21,17 @@ pub struct Registry {
 #[derive(Serialize)]
 pub struct Created {
     pub listener_id: String,
+    pub url: String,
+    pub expires_at: String,
+    pub wake: &'static str,
+    pub delivery: DeliveryTarget,
+    pub setup_hint: String,
+}
+
+/// Operator-only worker subscription receipt; built-ins include the sender credential.
+#[derive(Serialize)]
+pub struct OperatorCreated {
+    pub listener_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     pub url: String,
@@ -158,31 +169,56 @@ impl Registry {
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
         request.validate_wake()?;
-        self.register(request, origin, None)
+        let (id, expires_at, delivery) = self.register(&request, None)?;
+        Ok(Created {
+            setup_hint: request.blueprint.agent_setup_hint(&id),
+            url: format!("{origin}/l/{id}"),
+            listener_id: id,
+            expires_at,
+            wake: if matches!(delivery, DeliveryTarget::Fresh { .. }) {
+                "fresh"
+            } else {
+                "manual"
+            },
+            delivery,
+        })
     }
 
+    /// Operator only: binds a consumer and returns private sender setup material.
     pub fn listen_for(
         &self,
         consumer: &str,
         source: WorkerSubscription,
         origin: &str,
-    ) -> Result<Created> {
+    ) -> Result<OperatorCreated> {
         if consumer.starts_with(crate::wake::PREFIX) {
             return Err(Error::Invalid(
                 "use a fresh listener to bind a wake profile",
             ));
         }
-        self.register(source.into(), origin, Some(consumer))
+        let request = source.into();
+        let (id, expires_at, delivery) = self.register(&request, Some(consumer))?;
+        Ok(OperatorCreated {
+            secret: request
+                .blueprint
+                .is_builtin()
+                .then(|| self.key.signing_secret(&id)),
+            url: format!("{origin}/l/{id}"),
+            listener_id: id,
+            expires_at,
+            wake: "manual",
+            delivery,
+            setup_hint: request.blueprint.setup_hint(),
+        })
     }
 
     fn register(
         &self,
-        request: ListenRequest,
-        origin: &str,
+        request: &ListenRequest,
         consumer: Option<&str>,
-    ) -> Result<Created> {
+    ) -> Result<(String, String, DeliveryTarget)> {
         let id = crypto::new_id("lsn")?;
-        let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
+        let spec = serde_json::to_string(request).map_err(|_| Error::Corrupt)?;
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let installed = manifest::resolve(&tx, &request.blueprint)?;
@@ -219,15 +255,30 @@ impl Registry {
         )?;
         audit(&tx, &id, "listener.created", None)?;
         tx.commit()?;
-        Ok(Created {
-            secret: installed.is_none().then(|| self.key.signing_secret(&id)),
-            url: format!("{origin}/l/{id}"),
-            listener_id: id,
-            expires_at,
-            wake: if fresh.is_some() { "fresh" } else { "manual" },
-            delivery: consumer.map(str::to_owned).into(),
-            setup_hint: request.blueprint.setup_hint(),
-        })
+        Ok((id, expires_at, consumer.map(str::to_owned).into()))
+    }
+
+    /// Operator only: recover the signing secret for a live built-in listener in this registry.
+    pub fn setup_secret(&self, id: &str) -> Result<String> {
+        let (spec, active): (String, bool) = self
+            .connect()?
+            .query_row(
+                "SELECT spec, status='active' AND expires_at>unixepoch() AND event_count<max_events
+             FROM listeners WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        if !active {
+            return Err(Error::Gone);
+        }
+        if !stored_json::<ListenRequest>(&spec)?.blueprint.is_builtin() {
+            return Err(Error::Invalid(
+                "installed sources use an operator-provisioned signing key",
+            ));
+        }
+        Ok(self.key.signing_secret(id))
     }
 
     pub fn expire(&self) -> Result<usize> {

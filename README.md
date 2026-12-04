@@ -8,7 +8,7 @@ Atomik gives agents and applications an inbox for signed webhooks and an outbox 
 
 > Record the next successful GitHub check suite on `main` in `example/widget` within two hours.
 
-1. Copilot CLI calls Atomik's `listen` tool over the Model Context Protocol (MCP). You register the returned URL and listener signing secret in GitHub.
+1. Copilot CLI calls Atomik's `listen` tool over the Model Context Protocol (MCP). It gives you the URL and listener ID, never the signing secret. In a private operator terminal run `inbox setup <listener_id>` and use its key when registering the URL in GitHub.
 2. The gateway checks the signature, repository, branch, and result. A failed check doesn't count. Atomik records the first success and closes the listener; if none arrives, it expires after two hours.
 3. Later, ask Copilot which commit passed, or run `inbox show <listener_id>`.
 

@@ -14,7 +14,7 @@ pub use crypto::{MasterKey, generate_key};
 pub use dashboard::{ActivityQuery, ConnectionQuery, Dashboard};
 pub use manifest::MAX_MANIFEST_BYTES;
 pub use outbox::{AttemptResult, SendAttempt};
-pub use registry::{Created, Delivery, DeliveryHeaders, DeliveryTarget, Registry};
+pub use registry::{Created, Delivery, DeliveryHeaders, DeliveryTarget, OperatorCreated, Registry};
 pub use worker::WorkerQueue;
 
 pub const MAX_BODY: usize = 256 * 1024;

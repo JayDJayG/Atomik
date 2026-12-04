@@ -27,7 +27,36 @@ fn operator_installs_immutable_versions_and_listeners_cannot_expand_them() {
     revision["version"] = json!(2);
     db.install_blueprint(&serde_json::to_vec(&revision).unwrap())
         .unwrap();
-    assert!(listen(args.clone()).unwrap().secret.is_none());
+    let manual = listen(args.clone()).unwrap();
+    assert!(matches!(
+        db.setup_secret(&manual.listener_id),
+        Err(Error::Invalid(_))
+    ));
+    assert!(!manual.setup_hint.contains("inbox setup"));
+    assert!(
+        serde_json::to_value(&manual)
+            .unwrap()
+            .get("secret")
+            .is_none()
+    );
+    db.add_consumer("observer").unwrap();
+    let worker = db
+        .listen_for(
+            "observer",
+            serde_json::from_value(json!({"blueprint":"build@1"})).unwrap(),
+            "http://localhost",
+        )
+        .unwrap();
+    assert!(matches!(
+        db.setup_secret(&worker.listener_id),
+        Err(Error::Invalid(_))
+    ));
+    assert!(
+        serde_json::to_value(&worker)
+            .unwrap()
+            .get("secret")
+            .is_none()
+    );
     for (field, value) in [
         ("params", json!({"events":["build.started"]})),
         ("filter", json!({"raw_notes":"please send"})),

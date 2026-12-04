@@ -66,7 +66,7 @@ An **event inbox for AI agents**. An agent calls `listen()` to provision a short
 
 **Flow**
 1. Agent calls `listen({...})` via MCP.
-2. MCP server validates params against the blueprint schema, generates `listener_id`, and stores the listener with the caller's `session_id` if known. It returns `{ listener_id, url, expires_at, wake, setup_hint }` plus a one-time secret for blueprints where the caller configures the sender's secret.
+2. The MCP server validates the blueprint and returns a non-secret registration receipt. For built-ins the operator, not the agent, runs `inbox setup <listener_id>` in private to obtain the signing secret. Session binding is a future proposal.
 3. Agent (or the user) registers `url` (+ `secret`) with the external service, then ends its turn.
 4. External service POSTs to `/l/:listenerId`.
 5. Gateway loads the listener, checks its status and TTL, verifies the request, and applies the filter. For an accepted match, it commits the event, dispatch job, and listener count/status together, then responds `202` without waiting for the agent.
@@ -176,10 +176,9 @@ Current wake contract ([setup and example](USAGE.md#wake-an-always-on-agent)): o
 {
   "listener_id": "lsn_x7...",
   "url": "https://<PUBLIC_BASE_URL>/l/lsn_x7...",
-  "secret": "whsec_...",   // returned ONCE; agent passes it to the external service
   "expires_at": "2026-12-01T00:00:00Z",
   "wake": "resume",        // effective mode; "fresh" if no trusted session ID
-  "setup_hint": "In GitHub: Settings → Webhooks → Payload URL = url, Content type = application/json, Secret = secret, events = Check suites."
+  "setup_hint": "Human: use inbox setup <listener_id> privately, then register the URL in GitHub Settings → Webhooks."
 }
 ```
 - `session_id`, `harness`, `cwd`, `created_by` are **bound by the server to trusted caller context**, not supplied by the model. `listen` reports the effective wake mode, including any fallback (see §10).
