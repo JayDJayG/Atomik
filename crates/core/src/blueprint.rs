@@ -232,6 +232,11 @@ impl ListenRequest {
             return Err(Error::Invalid("max_events must be between 1 and 100"));
         }
         let events = &self.params.events;
+        if self.blueprint == Blueprint::Github && events.iter().any(|e| e == "issue") {
+            return Err(Error::Invalid(
+                "GitHub's issue webhook event is `issues`, not `issue`",
+            ));
+        }
         let valid_events = match &self.blueprint {
             Blueprint::Webhook => events.is_empty(),
             Blueprint::Github => {

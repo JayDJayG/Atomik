@@ -169,6 +169,215 @@ fn manual_subscription_preserves_the_note_and_enforces_listener_limits() {
 }
 
 #[test]
+fn last_delivery_selects_the_latest_attempt_without_exposing_its_inputs() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let key = generate_key().unwrap();
+    let db = open(&path, &key);
+    let raw = Connection::open(&path).unwrap();
+    // Force every audit timestamp to tie, including cancellation after a match.
+    raw.execute_batch("CREATE TRIGGER tie_at AFTER INSERT ON audit BEGIN UPDATE audit SET at=0 WHERE rowid=NEW.rowid; END").unwrap();
+    let l = db
+        .listen(
+            request(json!({
+                "blueprint":"github", "params":{"events":["issues"]}, "filter":{"action":"opened"},
+                "max_events":2, "on_event":"PRIVATE_INSTRUCTION"
+            })),
+            "http://localhost",
+        )
+        .unwrap();
+    let id = &l.listener_id;
+    let operator_key = db.setup_secret(id).unwrap();
+    let secret = operator_key.as_str();
+    let body = br#"{"action":"opened","repository":{"full_name":"PRIVATE_REPO"},"PRIVATE_FIELD":"PRIVATE_BODY"}"#;
+    let signature = sign(secret, body);
+    let headers = |event, key| DeliveryHeaders {
+        github_signature: Some(&signature),
+        github_event: Some(event),
+        github_delivery: Some(key),
+        ..Default::default()
+    };
+    let check = |status: &str, outcome: &str, reason: &str, event_id: Option<&str>| {
+        let last = db.last_delivery(id).unwrap();
+        assert_eq!(last["listener_id"], *id);
+        assert_eq!(last["status"], status);
+        assert_eq!(last["outcome"], outcome);
+        assert_eq!(last["reason"], reason);
+        assert_eq!(last["event_id"], json!(event_id));
+        assert_eq!(
+            last["at"],
+            json!((outcome != "no_delivery").then_some("1970-01-01T00:00:00Z"))
+        );
+        assert!(!last["remediation"].as_str().unwrap().is_empty());
+        let output = last.to_string();
+        for private in ["PRIVATE_", secret, &signature, &key] {
+            assert!(!output.contains(private));
+        }
+    };
+    assert!(matches!(
+        db.last_delivery("PRIVATE_UNKNOWN"),
+        Err(Error::NotFound)
+    ));
+    check("active", "no_delivery", "no_recorded_attempt", None);
+
+    let Delivery::Accepted { event_id } = db
+        .deliver(id, headers("issues", "PRIVATE_KEY"), body)
+        .unwrap()
+    else {
+        panic!("expected match")
+    };
+    check("active", "accepted", "matched", Some(&event_id));
+    assert!(matches!(
+        db.deliver(id, headers("PRIVATE_EVENT", "PRIVATE_OTHER_KEY"), body),
+        Ok(Delivery::Skipped)
+    ));
+    check("active", "skipped", "policy_mismatch", None);
+    let invalid = DeliveryHeaders {
+        github_signature: Some("PRIVATE_SIGNATURE"),
+        ..headers("issues", "PRIVATE_KEY")
+    };
+    assert!(matches!(
+        db.deliver(id, invalid, body),
+        Err(Error::Unauthorized)
+    ));
+    check("active", "rejected", "invalid_signature", None);
+    assert!(matches!(
+        db.deliver_with_headers(id, |_| Err(Error::Invalid("PRIVATE_HEADER_ERROR")), body),
+        Err(Error::Invalid(_))
+    ));
+    check("active", "rejected", "invalid_headers", None);
+    let invalid_json = b"PRIVATE_NOT_JSON";
+    let signed = sign(secret, invalid_json);
+    let invalid = DeliveryHeaders {
+        github_signature: Some(&signed),
+        ..headers("issues", "PRIVATE_OTHER_KEY")
+    };
+    assert!(matches!(
+        db.deliver(id, invalid, invalid_json),
+        Err(Error::Invalid(_))
+    ));
+    check("active", "rejected", "invalid_json", None);
+
+    db.cancel(id).unwrap();
+    check("cancelled", "rejected", "invalid_json", None);
+    assert!(matches!(
+        db.deliver(id, headers("issues", "PRIVATE_KEY"), body),
+        Ok(Delivery::Duplicate { .. })
+    ));
+    check(
+        "cancelled",
+        "duplicate",
+        "already_accepted",
+        Some(&event_id),
+    );
+    raw.execute("UPDATE listeners SET expires_at=0 WHERE id=?1", [id])
+        .unwrap();
+    assert!(matches!(
+        db.deliver(id, headers("issues", "PRIVATE_OTHER_KEY"), body),
+        Err(Error::Gone)
+    ));
+    check("cancelled", "inactive", "listener_cancelled", None);
+}
+
+#[test]
+fn last_delivery_does_not_guess_at_missing_history() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let key = generate_key().unwrap();
+    let db = open(&path, &key);
+    let listen = || {
+        db.listen(
+            request(json!({"blueprint":"webhook","on_event":"Inspect"})),
+            "http://localhost",
+        )
+        .unwrap()
+    };
+    let l = listen();
+    let untouched = listen();
+    let id = &l.listener_id;
+    assert!(matches!(
+        db.deliver(id, DeliveryHeaders::default(), b"{}"),
+        Err(Error::Unauthorized)
+    ));
+    let raw = Connection::open(&path).unwrap();
+    // Reopen a registry with just the generic audit actions old gateways wrote.
+    raw.execute_batch("ALTER TABLE audit DROP COLUMN delivery_reason")
+        .unwrap();
+    let db = open(&path, &key);
+    let last = db.last_delivery(id).unwrap();
+    assert_eq!(last["outcome"], "rejected");
+    assert_eq!(last["reason"], "unknown");
+    raw.execute("UPDATE audit SET delivery_reason='PRIVATE_UNRECOGNIZED_CAUSE' WHERE action='event.rejected'", []).unwrap();
+    let last = db.last_delivery(id).unwrap();
+    assert_eq!(last["reason"], "unknown");
+    assert!(!last.to_string().contains("PRIVATE_"));
+    // An old duplicate or inactive delivery committed only event.received.
+    raw.execute(
+        "INSERT INTO audit(listener_id,action) VALUES (?1,'event.received')",
+        [id],
+    )
+    .unwrap();
+    db.cancel(id).unwrap();
+    let last = db.last_delivery(id).unwrap();
+    assert_eq!(last["status"], "cancelled");
+    assert_eq!(last["outcome"], "unknown");
+    assert_eq!(last["reason"], "unknown");
+    db.cancel(&untouched.listener_id).unwrap();
+    let none = db.last_delivery(&untouched.listener_id).unwrap();
+    assert_eq!(none["status"], "cancelled");
+    assert_eq!(none["outcome"], "no_delivery");
+    assert!(none["at"].is_null());
+}
+
+#[test]
+fn last_delivery_coalesces_rate_limited_spam_until_another_attempt_gets_through() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let db = open(&path, &generate_key().unwrap());
+    let l = db
+        .listen(
+            request(json!({"blueprint":"webhook","on_event":"Inspect"})),
+            "http://localhost",
+        )
+        .unwrap();
+    let id = &l.listener_id;
+    let raw = Connection::open(&path).unwrap();
+    let rows = || {
+        raw.query_row(
+            "SELECT count(*) FROM audit WHERE listener_id=?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let post = || db.deliver(id, DeliveryHeaders::default(), b"{}");
+    let (mut consecutive, mut first_size) = (0, 0);
+    // If the wall clock crosses a minute boundary, fill the new window instead.
+    for _ in 0..100 {
+        match post() {
+            Err(Error::Unauthorized) => consecutive = 0,
+            Err(Error::RateLimited) => {
+                if consecutive == 0 {
+                    first_size = rows();
+                }
+                consecutive += 1;
+                if consecutive == 10 {
+                    break;
+                }
+            }
+            other => panic!("unexpected receipt: {other:?}"),
+        }
+    }
+    assert_eq!(consecutive, 10);
+    assert_eq!(rows(), first_size);
+    assert_eq!(db.last_delivery(id).unwrap()["outcome"], "rate_limited");
+    raw.execute("UPDATE listeners SET rate_window=0 WHERE id=?1", [id])
+        .unwrap();
+    assert!(matches!(post(), Err(Error::Unauthorized)));
+    assert_eq!(db.last_delivery(id).unwrap()["outcome"], "rejected");
+}
+
+#[test]
 fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("inbox.db");
@@ -209,6 +418,9 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() 
 
     let db = open(&path, &key);
     assert!(matches!(db.setup_secret(id), Err(Error::Gone)));
+    let last = db.last_delivery(id).unwrap();
+    assert_eq!(last["status"], "fulfilled");
+    assert_eq!(last["outcome"], "accepted");
     // A known delivery key must not reveal the original receipt without a valid signature.
     assert!(matches!(
         db.deliver(id, headers("check_suite"), b"{}"),
@@ -222,6 +434,7 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() 
         ..headers("check_suite")
     };
     assert!(matches!(db.deliver(id, new, body), Err(Error::Gone)));
+    assert_eq!(db.last_delivery(id).unwrap()["reason"], "listener_expired");
     let result = db.get(id).unwrap();
     assert_eq!(result["status"], "fulfilled");
     assert_eq!(result["event_count"], 1);

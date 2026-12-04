@@ -417,9 +417,21 @@ impl Registry {
         let b = Blueprint::try_from(reference)?;
         let db = self.connect()?;
         let Some(m) = resolve(&db, &b)? else {
-            return Ok(
-                json!({"blueprint": b, "builtin":true, "setup_hint":b.agent_setup_hint("<listener-id>")}),
-            );
+            let mut description = json!({"blueprint": b, "builtin":true, "setup_hint":b.agent_setup_hint("<listener-id>")});
+            match b {
+                Blueprint::Github => {
+                    description["events"] = json!({"required":true,"max":16,"examples":["issues","check_suite","push","pull_request"],"rule":"Use the exact GitHub webhook event name; examples are not an exhaustive allowlist."});
+                    description["filters"] = json!({"event":"selected event name","repository":"owner/repo","action":"payload action","branch":"check_suite head_branch only","conclusion":"check_suite conclusion only"});
+                    description["example"] = json!({"blueprint":"github","params":{"events":["issues"]},"filter":{"repository":"OWNER/REPO","action":"opened"},"on_event":"Report the opened issue number."});
+                }
+                Blueprint::Webhook => {
+                    description["events"] = json!({"required":false,"max":0});
+                    description["filters"] = json!({"rule":"Use exact $.object.key paths and scalar JSON equality; no wildcards or arrays."});
+                    description["example"] = json!({"blueprint":"webhook","filter":{"$.data.status":"paid"},"on_event":"Record the payment status."});
+                }
+                Blueprint::Installed(_) => return Err(Error::Corrupt),
+            }
+            return Ok(description);
         };
         Ok(
             json!({"blueprint":m.reference(), "enabled":!disabled(&db, &m.reference())?, "events":m.allowed_events(),"fields":m.public_fields()}),

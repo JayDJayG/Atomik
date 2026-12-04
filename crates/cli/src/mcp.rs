@@ -128,6 +128,17 @@ impl Inbox {
         let db = self.db.clone();
         run(move || db.cancel(&input.listener_id)).await
     }
+
+    #[tool(
+        description = "Diagnose the most recent recorded delivery attempt for one listener. No payload, headers or credentials. Use when investigating a missing event, not to poll while waiting."
+    )]
+    async fn last_delivery(
+        &self,
+        Parameters(input): Parameters<ListenerId>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let db = self.db.clone();
+        run(move || db.last_delivery(&input.listener_id)).await
+    }
 }
 
 #[tool_handler]

@@ -167,6 +167,8 @@ Changing the tunnel does not change listener identity. If the **same registry an
 
 A timed-out, full, or cancelled listener, or a switch to an unrelated registry, requires a new listener, URL and built-in signing secret. Edit or remove the old GitHub hook yourself; local listener expiry never removes it.
 
+The agent can inspect a built-in's examples and filter rules with `list_blueprints` and `{"reference":"github"}` or `{"reference":"webhook"}`. Use GitHub's exact webhook event name (`issues`, not `issue`); `branch` and `conclusion` are specific to `check_suite`. When diagnosing a missing match, call `last_delivery` once with the listener ID for a redacted outcome. This is not a reason to poll; no recorded request is not proof GitHub never tried.
+
 | What you see | What to check |
 |---|---|
 | `atomik` isn't available in the agent | In terminal B, check `inbox --version` and `inbox blueprint ls`, then relaunch Copilot there. New terminals don't inherit another terminal's registry settings. |

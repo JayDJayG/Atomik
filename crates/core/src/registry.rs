@@ -1,3 +1,5 @@
+mod delivery_audit;
+
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -155,6 +157,7 @@ impl Registry {
         if version < 5 {
             tx.execute_batch(include_str!("wake_v5.sql"))?;
         }
+        delivery_audit::initialize(&tx)?;
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         Ok(registry)
@@ -423,16 +426,28 @@ impl Registry {
              rate_window=unixepoch()/60 WHERE id=?1 AND (rate_window!=unixepoch()/60 OR rate_count<30)", [id],
         )?;
         if counted == 0 {
+            delivery_audit::rate_limited(&tx, id)?;
             tx.commit()?;
             return Err(Error::RateLimited);
         }
         audit(&tx, id, "event.received", None)?;
         let installed = manifest::resolve(&tx, &request.blueprint)?;
-        let verified = (|| -> Result<_> {
+        let header = |name: &str| header(name).map_err(|e| (e, delivery_audit::HEADERS));
+        let verified = (|| {
             if let Some(m) = &installed {
-                m.verify(header(m.signature_header())?, body)?;
-                let payload = crate::signed_json::object(body)?;
-                let (key, event) = m.identify(&payload)?;
+                m.verify(header(m.signature_header())?, body).map_err(|e| {
+                    let reason = match e {
+                        Error::Unauthorized => delivery_audit::SIGNATURE,
+                        Error::CredentialUnavailable => delivery_audit::CREDENTIAL,
+                        _ => delivery_audit::UNKNOWN,
+                    };
+                    (e, reason)
+                })?;
+                let payload =
+                    crate::signed_json::object(body).map_err(|e| (e, delivery_audit::JSON))?;
+                let (key, event) = m
+                    .identify(&payload)
+                    .map_err(|e| (e, delivery_audit::IDENTITY))?;
                 return Ok((Some(key.to_owned()), Some(event.to_owned()), Some(payload)));
             }
             let github = request.blueprint == Blueprint::Github;
@@ -442,7 +457,7 @@ impl Registry {
                 "x-signature-256"
             })?;
             if !crypto::verify(&self.key.signing_secret(id), signature, body) {
-                return Err(Error::Unauthorized);
+                return Err((Error::Unauthorized, delivery_audit::SIGNATURE));
             }
             let key = header(if github {
                 "x-github-delivery"
@@ -457,38 +472,46 @@ impl Registry {
             if key.is_some_and(|k| k.trim().is_empty() || k.len() > 200)
                 || github && (key.is_none() || event.is_none_or(|s| s.is_empty() || s.len() > 64))
             {
-                return Err(Error::Invalid("invalid or missing delivery headers"));
+                return Err((
+                    Error::Invalid("invalid or missing delivery headers"),
+                    delivery_audit::HEADERS,
+                ));
             }
             Ok((key.map(str::to_owned), event.map(str::to_owned), None))
         })();
         let (key, event, parsed) = match verified {
             Ok(v) => v,
-            Err(e) => {
-                audit(&tx, id, "event.rejected", None)?;
-                tx.commit()?;
-                return Err(e);
-            }
+            Err((e, reason)) => return delivery_audit::deny(tx, id, "event.rejected", reason, e),
         };
         if let Some(key) = &key
             && let Some(event_id) = tx
                 .query_row(
                     "SELECT id FROM events WHERE listener_id=?1 AND delivery_key=?2",
                     params![id, key],
-                    |r| r.get(0),
+                    |r| r.get::<_, String>(0),
                 )
                 .optional()?
         {
+            audit(&tx, id, "event.duplicate", Some(&event_id))?;
             tx.commit()?;
             return Ok(Delivery::Duplicate { event_id });
         }
         if status != "active" || expired {
-            tx.commit()?;
-            return Err(Error::Gone);
+            let reason = if status == "cancelled" {
+                delivery_audit::CANCELLED
+            } else {
+                delivery_audit::EXPIRED
+            };
+            return delivery_audit::deny(tx, id, "event.inactive", reason, Error::Gone);
         }
         let Some(payload) = parsed.or_else(|| serde_json::from_slice::<Value>(body).ok()) else {
-            audit(&tx, id, "event.rejected", None)?;
-            tx.commit()?;
-            return Err(Error::Invalid("expected a signed JSON payload"));
+            return delivery_audit::deny(
+                tx,
+                id,
+                "event.rejected",
+                delivery_audit::JSON,
+                Error::Invalid("expected a signed JSON payload"),
+            );
         };
         let (summary, projection, stored_payload) = if let Some(m) = &installed {
             let now = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
@@ -509,9 +532,13 @@ impl Registry {
                     return Ok(Delivery::Skipped);
                 }
                 Err(e) => {
-                    audit(&tx, id, "event.rejected", None)?;
-                    tx.commit()?;
-                    return Err(e);
+                    return delivery_audit::deny(
+                        tx,
+                        id,
+                        "event.rejected",
+                        delivery_audit::PROJECTION,
+                        e,
+                    );
                 }
             }
         } else {
@@ -532,8 +559,7 @@ impl Registry {
         };
         if let Some(profile) = &request.wake_profile
             && tx.execute("UPDATE wake_profiles SET remaining=remaining-1 WHERE reference=?1 AND disabled=0 AND remaining>0", [profile])? == 0 {
-            tx.commit()?;
-            return Err(Error::Gone);
+            return delivery_audit::deny(tx, id, "event.inactive", delivery_audit::WAKE_PROFILE, Error::Gone);
         }
         let event_id = crypto::new_id("evt")?;
         let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)
