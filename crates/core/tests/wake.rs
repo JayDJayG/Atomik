@@ -1,4 +1,4 @@
-use atomik_core::{ListenRequest, MasterKey, Registry, generate_key};
+use atomik_core::{Error, ListenRequest, MasterKey, Registry, generate_key};
 use serde_json::{Value, json};
 
 #[test]
@@ -50,6 +50,41 @@ fn fresh_runs_require_a_pinned_operator_task_and_never_adopt_an_existing_listene
     assert_eq!(listen(base.clone()).unwrap().wake, "fresh");
     db.disable_wake_profile("build-summary@1").unwrap();
     assert!(listen(base).is_err());
+}
+
+#[test]
+fn rotation_rejects_missing_invalid_and_wake_names_without_reissuing_credentials()
+-> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Registry::open(
+        dir.path().join("inbox.db"),
+        MasterKey::from_hex(&generate_key()?)?,
+    )?;
+    let token = db.add_consumer("reporter")?;
+    db.install_blueprint(include_bytes!("../../../examples/blueprints/build.json"))?;
+    let wake =
+        db.install_wake_profile(include_bytes!("../../../examples/wakes/build-summary.json"))?;
+
+    for bad in [
+        "missing",
+        "",
+        " reporter",
+        "reporter!",
+        &"x".repeat(65),
+        "wake:build-summary@1",
+    ] {
+        assert!(
+            matches!(db.rotate_consumer(bad), Err(Error::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+    db.add_consumer("missing")?;
+    assert!(db.authorize_worker(&token)?.try_claim(60)?.is_none());
+    assert!(
+        db.authorize_worker(wake["token"].as_str().unwrap())?
+            .is_wake_host()
+    );
+    Ok(())
 }
 
 #[test]

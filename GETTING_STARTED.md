@@ -47,6 +47,27 @@ read -rsp 'Saved Atomik master key: ' INBOX_MASTER_KEY; printf '\n'
 
 In **A**, run `inbox start` and leave it running. Open <http://127.0.0.1:8787/healthz> in a browser: it should say `ok`.
 
+### Use a disposable registry for a live trial
+
+Instead of using your persistent Atomik directory, choose a **new, private trial directory**. In terminal A, generate the directory and key with one of these blocks. The last line prints only the **database path**. In B, set `INBOX_DB_PATH` to that exact absolute path and enter the same key at the hidden prompt. Save this **trial** key privately for the duration of the walkthrough. Do not mix it with your normal registry or master key.
+
+```powershell
+$trial = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ("atomik-trial-" + [guid]::NewGuid()))
+$env:INBOX_DB_PATH = Join-Path $trial.FullName 'trial.db'
+$env:INBOX_MASTER_KEY = Read-Host 'New saved trial key from inbox keygen' -MaskInput
+$env:INBOX_DB_PATH
+```
+
+```bash
+umask 077
+trial=$(mktemp -d "${TMPDIR:-/tmp}/atomik-trial.XXXXXXXX") || exit 1
+export INBOX_DB_PATH="$trial/trial.db" INBOX_MASTER_KEY
+read -rsp 'New saved trial key from inbox keygen: ' INBOX_MASTER_KEY; printf '\n'
+printf '%s\n' "$INBOX_DB_PATH"
+```
+
+Start `inbox start` **after** selecting the trial registry. When done, remove the GitHub hook and stop the tunnel, gateway, dashboard and any broker or sender for this trial. **Cancel is not erase:** it stops new intake but retains payloads, audit history and pending work. To discard the trial, verify the printed directory is the newly created `atomik-trial-*` directory. Delete only `trial.db` and its `trial.db-wal`/`trial.db-shm` sidecars if present, then remove the **empty** directory. Do not recursively delete a path from an environment variable or remove files from a live/persistent registry. Close the trial terminals to clear their environments.
+
 ## 3. Give GitHub a way to reach you
 
 GitHub can't call `127.0.0.1` on your laptop. Forward a public HTTPS address to `http://127.0.0.1:8787` with a reverse proxy or a tunnel you trust. For example, with [ngrok](https://ngrok.com/docs/getting-started/) configured, run `ngrok http 8787` in a separate terminal and keep it open. Check that `/healthz` at the HTTPS address also says `ok`. Expose **only the gateway**, never the private worker broker (port `8788`).

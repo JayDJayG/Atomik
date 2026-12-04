@@ -100,6 +100,8 @@ enum BlueprintCommand {
 enum WorkerCommand {
     /// Register a named consumer and print its credential once.
     Add { name: String },
+    /// Replace an application worker's bearer token without changing its queue or grants.
+    Rotate { name: String },
     /// Bind a NEW listener; read its source specification as JSON from stdin.
     Listen { name: String },
     /// Serve only the private claim/ack API, on a separate loopback port.
@@ -204,6 +206,9 @@ async fn main() -> Result<()> {
         Command::Worker { command } => match command {
             WorkerCommand::Add { name } => {
                 serde_json::json!({"consumer":name, "token":registry.add_consumer(&name)?})
+            }
+            WorkerCommand::Rotate { name } => {
+                serde_json::json!({"consumer":name, "token":registry.rotate_consumer(&name)?})
             }
             WorkerCommand::Listen { name } => {
                 let spec = serde_json::from_reader(std::io::stdin().lock())

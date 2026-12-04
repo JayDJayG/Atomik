@@ -166,6 +166,8 @@ Register the returned listener URL and **listener signing secret** in the sender
 
 Give the app only its **worker token** and the private address (`127.0.0.1:8788` by default), **not** the master key, registry files, or listener signing secret. Do not tunnel the worker port. The bearer token selects the queue on the server; neither the webhook nor a claim request can choose a different consumer.
 
+**Lost or retiring a worker token?** Stop that application, run `inbox worker rotate issue-recorder` in the operator's private terminal, store the replacement token in the application's secret store, and restart it. The old bearer token stops authorizing queue operations. The named consumer, pending jobs, grants, and existing lease deadlines remain intact. The replacement token can finish an existing valid claim if the application retained its claim token; otherwise wait for the lease to expire. Do not create a new worker or recreate listeners. This is for ordinary application workers, not wake profiles. For upgrades and restarts, preserve the original master key and registry; back up the stopped registry and its sidecars privately. Cancellation, rotation, and backups do not purge event data.
+
 **Rust:** depend on `atomik-worker` from `crates/worker` (e.g. `cargo add --path ..\Atomik\crates\worker` in a sibling project). In your Tokio worker loop:
 
 ```rust

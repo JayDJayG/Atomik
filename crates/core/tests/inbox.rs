@@ -347,6 +347,64 @@ fn inspection_and_ingress_enforce_separate_byte_limits() {
 }
 
 #[test]
+fn rotating_a_lost_bearer_preserves_the_queue_binding_and_live_lease() -> atomik_core::Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let key = generate_key()?;
+    let db = open(&path, &key);
+    let token = db.add_consumer("recorder")?;
+    let old = db.authorize_worker(&token)?;
+    let listener = db.listen_for(
+        "recorder",
+        serde_json::from_value(json!({"blueprint":"webhook","max_events":3})).unwrap(),
+        "http://localhost",
+    )?;
+    let signature = sign(listener.secret.as_deref().unwrap(), b"{}");
+    let post = |key| -> atomik_core::Result<String> {
+        match db.deliver(
+            &listener.listener_id,
+            DeliveryHeaders {
+                signature: Some(&signature),
+                idempotency_key: Some(key),
+                ..Default::default()
+            },
+            b"{}",
+        )? {
+            Delivery::Accepted { event_id } => Ok(event_id),
+            other => panic!("expected a new event, got {other:?}"),
+        }
+    };
+    let leased = post("first")?;
+    let claim = old.try_claim(60)?.unwrap();
+    assert_eq!(claim.record.event_id, leased);
+    assert!(old.try_claim(60)?.is_none()); // A long poll retains this handle between attempts.
+    let pending = post("second")?;
+
+    // The operator has only the worker's name, not the lost bearer.
+    let replacement = open(&path, &key).rotate_consumer("recorder")?;
+    assert!(matches!(
+        db.authorize_worker(&token),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(old.try_claim(60), Err(Error::WorkerUnauthorized)));
+    assert!(matches!(
+        old.acknowledge(&leased, &claim.claim_token),
+        Err(Error::WorkerUnauthorized)
+    ));
+
+    let fresh = db.authorize_worker(&replacement)?;
+    let next = fresh.try_claim(60)?.unwrap();
+    assert_eq!(next.record.event_id, pending);
+    fresh.acknowledge(&leased, &claim.claim_token)?;
+    fresh.acknowledge(&pending, &next.claim_token)?;
+    assert!(fresh.try_claim(60)?.is_none());
+    assert!(matches!(old.try_claim(60), Err(Error::WorkerUnauthorized)));
+    let after = post("third")?;
+    assert_eq!(fresh.try_claim(60)?.unwrap().record.event_id, after);
+    Ok(())
+}
+
+#[test]
 fn cancelling_a_listener_preserves_accepted_work_but_not_an_expired_lease() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("inbox.db");

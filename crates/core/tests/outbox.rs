@@ -75,20 +75,9 @@ fn operator_policies_cannot_configure_unprotected_or_credential_bearing_urls() {
     ).is_err());
 }
 
-#[test]
-fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<()> {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("inbox.db");
-    let db = Registry::open(&path, MasterKey::from_hex(&generate_key()?)?)?;
-    let a = db.authorize_worker(&db.add_consumer("a")?)?;
-    let b = db.authorize_worker(&db.add_consumer("b")?)?;
-    db.install_destination(POLICY)?;
-    let mut m = message("reply-17");
-    assert!(matches!(a.publish(&m), Err(Error::PublishForbidden)));
-    db.grant_publish("a", DEST)?;
-    db.grant_publish("b", DEST)?;
+fn deliver_webhook(db: &Registry, consumer: &str) -> atomik_core::Result<String> {
     let listener = db.listen_for(
-        "a",
+        consumer,
         serde_json::from_value(json!({"blueprint":"webhook"})).unwrap(),
         "http://localhost",
     )?;
@@ -104,6 +93,22 @@ fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<(
         },
         b"{}",
     )?;
+    Ok(listener.listener_id)
+}
+
+#[test]
+fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let db = Registry::open(&path, MasterKey::from_hex(&generate_key()?)?)?;
+    let a = db.authorize_worker(&db.add_consumer("a")?)?;
+    let b = db.authorize_worker(&db.add_consumer("b")?)?;
+    db.install_destination(POLICY)?;
+    let mut m = message("reply-17");
+    assert!(matches!(a.publish(&m), Err(Error::PublishForbidden)));
+    db.grant_publish("a", DEST)?;
+    db.grant_publish("b", DEST)?;
+    let listener_id = deliver_webhook(&db, "a")?;
     let c = a.try_claim(60)?.unwrap();
     let claim = AckRequest {
         event_id: c.record.event_id,
@@ -120,7 +125,7 @@ fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<(
         Err(Error::Database(_))
     ));
     assert_eq!(
-        db.get(&listener.listener_id)?["events"][0]["dispatch_status"],
+        db.get(&listener_id)?["events"][0]["dispatch_status"],
         "leased"
     );
     raw.execute_batch(
@@ -138,7 +143,7 @@ fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<(
     let receipt = a.acknowledge_and_publish(&claim, &m)?;
     assert_eq!(receipt.state, OutboxState::Queued);
     assert_eq!(
-        db.get(&listener.listener_id)?["events"][0]["dispatch_status"],
+        db.get(&listener_id)?["events"][0]["dispatch_status"],
         "acknowledged"
     );
     assert_eq!(
@@ -163,6 +168,51 @@ fn publish_grants_and_reply_are_atomic_and_idempotent() -> atomik_core::Result<(
             .get::<_, u32>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn rotation_preserves_the_publish_grant_and_idempotent_receipts() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Registry::open(
+        dir.path().join("outbox.db"),
+        MasterKey::from_hex(&generate_key()?)?,
+    )?;
+    db.install_destination(POLICY)?;
+    let old = db.authorize_worker(&db.add_consumer("reporter")?)?;
+    db.grant_publish("reporter", DEST)?;
+    let m = message("standalone");
+    let id = old.publish(&m)?.message_id;
+    deliver_webhook(&db, "reporter")?;
+    let c = old.try_claim(60)?.unwrap();
+    let ack = AckRequest {
+        event_id: c.record.event_id,
+        claim_token: c.claim_token,
+    };
+    let reply = message("reply");
+    let reply_id = old.acknowledge_and_publish(&ack, &reply)?.message_id;
+
+    let fresh = db.authorize_worker(&db.rotate_consumer("reporter")?)?;
+    assert!(matches!(
+        old.publish(&message("new")),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(old.publish(&m), Err(Error::WorkerUnauthorized)));
+    assert!(matches!(
+        old.acknowledge_and_publish(&ack, &reply),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(
+        old.outbox_receipt(&id),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert_eq!(fresh.outbox_receipt(&id)?.state, OutboxState::Queued);
+    assert_eq!(fresh.publish(&m)?.message_id, id);
+    assert_eq!(
+        fresh.acknowledge_and_publish(&ack, &reply)?.message_id,
+        reply_id
+    );
+    assert_eq!(fresh.publish(&message("new"))?.state, OutboxState::Queued);
     Ok(())
 }
 
