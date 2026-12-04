@@ -1,4 +1,5 @@
 mod agent;
+mod dashboard;
 mod gateway;
 mod mcp;
 mod outbox;
@@ -24,6 +25,12 @@ enum Command {
     Start,
     /// Serve listener management tools over MCP stdio.
     Mcp,
+    /// Open a private, read-only dashboard for an existing registry.
+    Dashboard {
+        /// Loopback port (0 selects an available port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Generate a new master key. Save it securely before creating listeners.
     Keygen,
     /// List active listeners (or include inactive listeners).
@@ -149,6 +156,11 @@ async fn main() -> Result<()> {
     let db = env::var_os("INBOX_DB_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("inbox.db"));
+    if let Command::Dashboard { port } = command {
+        let dashboard = atomik_core::Dashboard::open(&db, key)
+            .with_context(|| format!("opening registry {} read-only", db.display()))?;
+        return dashboard::serve(dashboard, port).await;
+    }
     let registry =
         Registry::open(&db, key).with_context(|| format!("opening registry {}", db.display()))?;
     let result = match command {
@@ -197,7 +209,7 @@ async fn main() -> Result<()> {
             }
             WorkerCommand::Serve { port } => return worker::serve(registry, port).await,
         },
-        Command::Keygen | Command::Agent { .. } => unreachable!(),
+        Command::Keygen | Command::Agent { .. } | Command::Dashboard { .. } => unreachable!(),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

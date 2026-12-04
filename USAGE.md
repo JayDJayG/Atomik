@@ -23,6 +23,22 @@ On subsequent starts, set the same database path and master key. The key is 64 h
 
 Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
 
+## Observe events in the dashboard
+
+With the same `INBOX_DB_PATH` and `INBOX_MASTER_KEY` configured, run:
+
+```powershell
+inbox dashboard
+```
+
+Open the printed link in a browser. The dashboard binds only to `127.0.0.1`, chooses an available port by default, and opens an existing, current registry **read-only**. If the registry has not been initialized or needs migration, open it first with another operator command. To choose a local port, use `inbox dashboard --port 8789`. The dashboard does not start the gateway, broker, sender, or agent host.
+
+The launch link contains a temporary bearer credential after `#`: **do not share it**. Each dashboard start creates a new credential. The browser removes it from the address bar and keeps it in that tab's session storage for reloads. Reopen the latest link after restarting the dashboard. Do not tunnel or reverse-proxy the dashboard; protect the registry files and the operator's terminal and browser session from other users on the machine. The master key, signing secrets, raw payloads, and outbound message bodies are never sent to the dashboard.
+
+Use **Overview** for current counts and recorded issues; **Activity** to filter and page through listener audit entries and outbound messages; and **Connections** to inspect listener routes and filters, source verification and projection rules, destinations, and worker publish grants. Select an event to see its linked audit entries and any reply recorded with it. Event summaries are untrusted data.
+
+The dashboard reports registry evidence, not service connectivity: an active listener does not prove the gateway is running, and an enabled destination does not prove it is reachable. A worker ACK means the worker accepted responsibility, not that its work completed. An outbound **Accepted** state means the endpoint returned 2xx, not that downstream work completed. Outbound entries are ordered by enqueue time and show the latest outcome; individual attempt timestamps are not stored. Timestamps have one-second resolution, so entries sharing a timestamp may appear in arbitrary order. Request-received, skipped, and rejected audit records have no event ID, and the registry does not record a specific rejection reason. Email and SMS integrations are not yet supported.
+
 ## Using Atomik with GitHub Copilot CLI
 
 With the gateway started and the variables set, register Atomik **once** with a signed-in Copilot CLI:

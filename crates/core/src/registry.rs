@@ -111,7 +111,7 @@ impl Registry {
                     [registry.key.registry_tag().as_slice()],
                 )?;
             }
-            1..=5 => {
+            1..=crate::SCHEMA_VERSION => {
                 let tag: Vec<u8> =
                     tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
                 if tag.as_slice() != registry.key.registry_tag() {

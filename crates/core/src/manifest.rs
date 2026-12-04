@@ -151,6 +151,29 @@ impl Kind {
 }
 
 impl Manifest {
+    pub(crate) fn allowed_events(&self) -> &[String] {
+        &self.event.allow
+    }
+
+    pub(crate) fn verification_scheme(&self) -> &'static str {
+        match self.verify.scheme {
+            Scheme::HmacSha256 => "hmac-sha256",
+        }
+    }
+
+    pub(crate) fn max_age_seconds(&self) -> Option<u32> {
+        self.freshness
+            .as_ref()
+            .map(|freshness| freshness.max_age_seconds)
+    }
+
+    pub(crate) fn public_fields(&self) -> Vec<Value> {
+        self.fields
+            .iter()
+            .map(|field| json!({"name":field.name,"type":field.kind,"equals":field.equals}))
+            .collect()
+    }
+
     fn reference(&self) -> String {
         format!("{}@{}", self.name, self.version)
     }
@@ -396,13 +419,8 @@ impl Registry {
         let Some(m) = resolve(&db, &b)? else {
             return Ok(json!({"blueprint": b, "builtin":true, "setup_hint":b.setup_hint()}));
         };
-        let fields: Vec<_> = m
-            .fields
-            .iter()
-            .map(|f| json!({"name":f.name,"type":f.kind,"equals":f.equals}))
-            .collect();
         Ok(
-            json!({"blueprint":m.reference(), "enabled":!disabled(&db, &m.reference())?, "events":m.event.allow,"fields":fields}),
+            json!({"blueprint":m.reference(), "enabled":!disabled(&db, &m.reference())?, "events":m.allowed_events(),"fields":m.public_fields()}),
         )
     }
 

@@ -20,6 +20,10 @@ GitHub and generic signed webhooks are built in. For another service that signs 
 
 If an application should act on a match, [bind a new listener to its worker](USAGE.md#delivering-events-to-an-application-worker). A worker can receive the same event twice, so it uses the event ID to avoid repeating work. To send a signed build result to a status service, it needs a [separate outbox grant for that destination](USAGE.md#publishing-through-the-outbox).
 
+## See your event activity
+
+Run `inbox dashboard` with your existing registry configured, then open the private link it prints. The read-only dashboard shows listeners, source blueprints, destinations, audit activity, worker handoffs, and outbound message states. [Dashboard setup and limitations](USAGE.md#observe-events-in-the-dashboard).
+
 ## Try it locally
 
 From the checkout with Rust and Cargo installed:

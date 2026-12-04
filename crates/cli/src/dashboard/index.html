@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Atomik — Event dashboard</title>
+    <link rel="stylesheet" href="/assets/dashboard.css">
+    <script defer src="/assets/dashboard.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace-main">Skip to content</a>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+              <circle cx="20" cy="20" r="13" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="20" cy="20" r="5" fill="currentColor"/>
+              <circle cx="30" cy="11" r="3" fill="currentColor"/>
+              <circle cx="10" cy="29" r="3" fill="currentColor"/>
+            </svg>
+          </div>
+          <div><span class="brand-name">atomik<span class="brand-period">.</span></span><span class="brand-caption">EVENT GATEWAY</span></div>
+        </div>
+
+        <div class="side-section-label">WORKSPACE</div>
+        <nav class="navigation" aria-label="Dashboard">
+          <button type="button" class="nav-item is-current" data-view="overview" aria-current="page">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1"/><rect x="11.5" y="2.5" width="6" height="6" rx="1"/><rect x="2.5" y="11.5" width="6" height="6" rx="1"/><rect x="11.5" y="11.5" width="6" height="6" rx="1"/></svg>
+            <span>Overview</span><span class="nav-arrow" aria-hidden="true">↗</span>
+          </button>
+          <button type="button" class="nav-item" data-view="activity">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3 10h3.5l2-5 3.2 10 2.1-5H17"/></svg>
+            <span>Activity</span><span class="nav-arrow" aria-hidden="true">↗</span>
+          </button>
+          <button type="button" class="nav-item" data-view="connections">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="5" cy="10" r="2.3"/><circle cx="15" cy="5" r="2.3"/><circle cx="15" cy="15" r="2.3"/><path d="m7 9 5.8-3M7 11l5.8 3"/></svg>
+            <span>Connections</span><span class="nav-arrow" aria-hidden="true">↗</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <div class="side-note">
+            <span class="side-note-icon" aria-hidden="true">✳</span>
+            <p class="side-note-title">A little more clarity.</p>
+            <p>See what came in, where it went, and what Atomik knows about it.</p>
+          </div>
+          <div class="private-label"><span class="private-dot"></span> PRIVATE OPERATOR VIEW</div>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="breadcrumb"><span>WORKSPACE</span><span class="breadcrumb-slash">/</span><strong id="breadcrumb-current">Overview</strong></div>
+          <div class="topbar-actions">
+            <span class="sync-state" id="sync-state"><span class="sync-dot"></span><span id="sync-label">Connecting</span></span>
+            <button type="button" class="refresh-button" id="refresh" aria-label="Refresh dashboard" title="Refresh dashboard">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M16 8a6.1 6.1 0 0 0-10.7-2L3.5 8M4 12a6.1 6.1 0 0 0 10.7 2l1.8-2"/><path d="M3.5 4.5V8H7M16.5 15.5V12H13"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <main class="main-content" id="workspace-main" tabindex="-1">
+          <noscript><div class="notice">JavaScript is required to view the dashboard.</div></noscript>
+          <div class="notice" id="notice" role="alert" hidden></div>
+
+          <section id="view-overview" aria-labelledby="overview-title">
+            <div class="hero">
+              <div class="hero-copy">
+                <p class="eyebrow"><span class="eyebrow-dot"></span> THE BIG PICTURE <span class="eyebrow-number">01 / 03</span></p>
+                <h1 id="overview-title">The whole story,<br><em>in one place.</em></h1>
+                <p class="hero-description">A clear view of what comes in, what goes out, and everything Atomik records along the way.</p>
+                <div class="hero-meta"><span class="lock-icon" aria-hidden="true">◈</span> YOUR REGISTRY <span class="meta-divider"></span> READ-ONLY VIEW</div>
+              </div>
+              <div class="hero-illustration" aria-hidden="true">
+                <div class="illustration-label">AN EVENT'S JOURNEY <span>↗</span></div>
+                <svg viewBox="0 0 310 150" fill="none">
+                  <path d="M47 75h62m92 0h62" stroke="#9DA798" stroke-width="1.5" stroke-dasharray="3 5"/>
+                  <circle cx="47" cy="75" r="24" fill="#F9FAF3" stroke="#C9D0BF"/>
+                  <path d="M38 75h18m-6-6 6 6-6 6" stroke="#344539" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <circle cx="155" cy="75" r="45" fill="#E4EBCF" stroke="#BECBA3"/>
+                  <circle cx="155" cy="75" r="31" stroke="#A7B891" stroke-dasharray="2 4"/>
+                  <circle cx="155" cy="75" r="13" fill="#24332A"/>
+                  <circle cx="177" cy="54" r="5" fill="#24332A"/>
+                  <circle cx="133" cy="96" r="5" fill="#24332A"/>
+                  <circle cx="263" cy="75" r="24" fill="#F9FAF3" stroke="#C9D0BF"/>
+                  <path d="M254 75h18m-6-6 6 6-6 6" stroke="#344539" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div class="illustration-captions"><span>INPUT</span><span>ATOMIK</span><span>HANDOFF</span></div>
+              </div>
+            </div>
+
+            <div class="metrics" aria-label="Registry overview">
+              <article class="metric metric-featured">
+                <div class="metric-top"><span>ACTIVE LISTENERS</span><span class="metric-glyph" aria-hidden="true">↗</span></div>
+                <strong class="metric-value" id="metric-listeners">—</strong>
+                <p id="metric-listeners-note">Loading registry…</p>
+              </article>
+              <article class="metric">
+                <div class="metric-top"><span>RECORDED EVENTS</span><span class="metric-index">01</span></div>
+                <strong class="metric-value" id="metric-events">—</strong>
+                <p>Verified &amp; matched, all time</p>
+              </article>
+              <article class="metric">
+                <div class="metric-top"><span>AWAITING HANDOFF</span><span class="metric-index">02</span></div>
+                <strong class="metric-value" id="metric-waiting">—</strong>
+                <p id="metric-waiting-note">Waiting for a worker</p>
+              </article>
+              <article class="metric">
+                <div class="metric-top"><span>OUTBOUND FAILURES</span><span class="metric-index">03</span></div>
+                <strong class="metric-value" id="metric-failed">—</strong>
+                <p>Messages with a failed state</p>
+              </article>
+            </div>
+
+            <div class="overview-grid">
+              <section class="panel activity-panel" aria-labelledby="recent-title">
+                <div class="panel-heading">
+                  <div><p class="section-kicker">THE LATEST</p><h2 id="recent-title">Recent activity<span class="heading-period">.</span></h2></div>
+                  <button class="text-button" type="button" data-go="activity">View all <span aria-hidden="true">↗</span></button>
+                </div>
+                <div id="overview-activity" class="activity-list"><p class="loading">Loading activity…</p></div>
+              </section>
+
+              <div class="right-stack">
+                <section class="panel attention-panel" aria-labelledby="attention-title">
+                  <div class="panel-heading">
+                    <div><p class="section-kicker">WORTH A LOOK</p><h2 id="attention-title">Attention<span class="heading-period">.</span></h2></div>
+                    <span class="small-orbit" aria-hidden="true">✳</span>
+                  </div>
+                  <div id="attention-content"><p class="loading">Checking recorded activity…</p></div>
+                </section>
+                <section class="panel connections-preview" aria-labelledby="connections-preview-title">
+                  <div class="panel-heading">
+                    <div><p class="section-kicker">AT A GLANCE</p><h2 id="connections-preview-title">Connections<span class="heading-period">.</span></h2></div>
+                    <button class="icon-link" type="button" data-go="connections" aria-label="View all connections">↗</button>
+                  </div>
+                  <div id="overview-connections"><p class="loading">Loading connections…</p></div>
+                </section>
+              </div>
+            </div>
+            <p class="page-footnote">A view of the registry, not a live health check of your gateway or workers.</p>
+          </section>
+
+          <section id="view-activity" aria-labelledby="activity-title" hidden>
+            <div class="page-intro">
+              <p class="eyebrow"><span class="eyebrow-dot"></span> THE RECORD <span class="eyebrow-number">02 / 03</span></p>
+              <h1 id="activity-title">Every signal,<br><em>with context.</em></h1>
+              <p>Explore the audit trail and outbound messages. Select a record to see what Atomik knows.</p>
+            </div>
+            <div class="panel filter-panel">
+              <div class="filter-grid" role="search" aria-label="Filter activity">
+                <label class="filter-search"><span>SEARCH</span><input id="activity-search" type="search" maxlength="128" placeholder="Connection, worker, or ID"></label>
+                <label><span>DIRECTION</span><select id="activity-direction"><option value="all">All directions</option><option value="incoming">Incoming &amp; handoff</option><option value="outgoing">Outgoing</option></select></label>
+                <label><span>STATUS</span><select id="activity-status">
+                  <option value="all">All statuses</option>
+                  <optgroup label="Incoming"><option value="event.received">Request received</option><option value="event.matched">Event recorded</option><option value="event.rejected">Request rejected</option><option value="event.skipped">Request skipped</option></optgroup>
+                  <optgroup label="Handoff"><option value="worker.claimed">Worker claimed</option><option value="worker.acknowledged">Handoff acknowledged</option><option value="wake.permit_issued">Wake permit issued</option></optgroup>
+                  <optgroup label="Outgoing"><option value="queued">Queued</option><option value="sending">Sending</option><option value="delivered">Accepted by endpoint</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option></optgroup>
+                  <optgroup label="Listener"><option value="listener.created">Listener created</option><option value="listener.expired">Listener expired</option><option value="listener.cancelled">Listener cancelled</option></optgroup>
+                </select></label>
+                <label><span>TIME</span><select id="activity-period"><option value="all">All time</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option></select></label>
+              </div>
+            </div>
+            <section class="panel results-panel" aria-labelledby="activity-results-title">
+              <div class="panel-heading results-heading"><div><p class="section-kicker">AUDIT &amp; OUTBOX</p><h2 id="activity-results-title">Activity ledger<span class="heading-period">.</span></h2></div><span class="results-note">Newest first</span></div>
+              <div id="activity-results" class="activity-list"><p class="loading">Loading activity…</p></div>
+              <div class="pagination"><span id="activity-page" aria-live="polite"></span><div><button type="button" class="page-button" id="activity-previous">← Previous</button><button type="button" class="page-button" id="activity-next">Next →</button></div></div>
+            </section>
+            <p class="page-footnote">Times have one-second resolution; entries sharing a timestamp may be ordered arbitrarily. Outbox records are ordered by when they were queued and show their latest state, not an attempt timeline.</p>
+          </section>
+
+          <section id="view-connections" aria-labelledby="connections-title" hidden>
+            <div class="page-intro">
+              <p class="eyebrow"><span class="eyebrow-dot"></span> THE CONNECTIONS <span class="eyebrow-number">03 / 03</span></p>
+              <h1 id="connections-title">Know what’s<br><em>connected.</em></h1>
+              <p>See the sources, listener handoffs, and approved destinations in this registry.</p>
+            </div>
+            <div class="panel connections-controls">
+              <div class="connection-tabs" role="group" aria-label="Connection type">
+                <button type="button" class="tab is-selected" data-kind="listeners" aria-pressed="true">Listeners</button>
+                <button type="button" class="tab" data-kind="sources" aria-pressed="false">Source blueprints</button>
+                <button type="button" class="tab" data-kind="destinations" aria-pressed="false">Destinations</button>
+              </div>
+              <label class="connection-search"><span class="visually-hidden">Search connections</span><input id="connection-search" type="search" maxlength="128" placeholder="Search connections"></label>
+            </div>
+            <section class="panel results-panel" aria-labelledby="connection-results-title">
+              <div class="panel-heading results-heading"><div><p class="section-kicker" id="connection-kicker">INCOMING</p><h2 id="connection-results-title">Listeners<span class="heading-period">.</span></h2></div><span class="results-note" id="connection-results-note">Configured handoffs</span></div>
+              <div id="connection-results"><p class="loading">Loading connections…</p></div>
+              <div class="pagination"><span id="connection-page" aria-live="polite"></span><div><button type="button" class="page-button" id="connection-previous">← Previous</button><button type="button" class="page-button" id="connection-next">Next →</button></div></div>
+            </section>
+            <p class="page-footnote">Enabled policies and active listeners are configuration states; they do not prove a service or worker is online.</p>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <dialog class="detail-dialog" id="detail-dialog" aria-labelledby="detail-title">
+      <div class="detail-shell">
+        <div class="detail-header"><div><p class="section-kicker" id="detail-kicker">RECORD DETAILS</p><h2 id="detail-title">Details<span class="heading-period">.</span></h2></div><button type="button" class="close-button" id="detail-close" aria-label="Close details">×</button></div>
+        <div id="detail-body" class="detail-body" aria-live="polite"></div>
+      </div>
+    </dialog>
+  </body>
+</html>

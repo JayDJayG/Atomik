@@ -1,5 +1,6 @@
 mod blueprint;
 mod crypto;
+mod dashboard;
 mod manifest;
 mod outbox;
 mod record;
@@ -10,12 +11,14 @@ mod worker;
 
 pub use blueprint::{Blueprint, ListenRequest, WorkerSubscription};
 pub use crypto::{MasterKey, generate_key};
+pub use dashboard::{ActivityQuery, ConnectionQuery, Dashboard};
 pub use manifest::MAX_MANIFEST_BYTES;
 pub use outbox::{AttemptResult, SendAttempt};
 pub use registry::{Created, Delivery, DeliveryHeaders, DeliveryTarget, Registry};
 pub use worker::WorkerQueue;
 
 pub const MAX_BODY: usize = 256 * 1024;
+pub(crate) const SCHEMA_VERSION: u32 = 5;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
