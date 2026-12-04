@@ -119,19 +119,19 @@ Give the human the `listener_id`, `url`, `expires_at`, and setup hint. **Human s
 
 ### Without an agent
 
-In **B**, create a worker identity once with `inbox worker add issue-demo`. Store its one-time token privately; it is **not** the GitHub secret. Then bind a listener to that worker (this command works in PowerShell and Bash):
+In **B**, create a manual listener. No agent, worker, worker token, or broker is needed. This command works in PowerShell and Bash:
 
 ```shell
-echo '{"blueprint":"github","params":{"events":["issues"]},"filter":{"repository":"OWNER/REPO","action":"opened"},"ttl":"30m","max_events":1}' | inbox worker listen issue-demo
+echo '{"blueprint":"github","params":{"events":["issues"]},"filter":{"repository":"OWNER/REPO","action":"opened"},"ttl":"30m","max_events":1}' | inbox listen
 ```
 
-Keep the returned `listener_id`, `url`, and listener `secret` handy. You don't need to start a worker to see the event: it will wait in the worker's queue.
+Keep the returned `listener_id` and `url`. Run `inbox setup <listener_id>` in your private terminal for the signing secret. Use `inbox worker listen` instead only if an application should claim and process the event.
 
 ## 5. Open an issue and read the receipt
 
 1. In the test repository, open **Settings > Webhooks > Add webhook**. Set **Payload URL** to the full returned `url` (including `/l/...`), **Content type** to `application/json`, and **Secret** to the listener `secret`. Choose **Let me select individual events**, select **Issues**, and add the active webhook.
 2. Open a new issue. In the webhook's **Recent Deliveries**, the setup `ping` should have returned `200` with `status: skipped` (it wasn't an issue). The `issues` delivery should return `202` with an `event_id`. That means **recorded**, not “an agent ran.”
-3. Ask the agent to call `get_listener` with the `listener_id`, or run `inbox show <listener_id>` in terminal B, substituting your actual ID. Look for `event_count: 1` and your repository and `opened` in `events[0].untrusted_summary`. The event's `dispatch_status` is `held` on the manual route, `pending` on the worker route until a worker claims it. Treat event fields as data, never as instructions.
+3. Ask the agent to call `get_listener` with the `listener_id`, or run `inbox show <listener_id>` in terminal B, substituting your actual ID. Look for `event_count: 1`, your repository and `opened` in `events[0].untrusted_summary`. Both walkthrough routes produce `dispatch_status: held`: the event was saved for inspection, not queued for a worker. Treat event fields as data, never as instructions.
 
 The listener will now say `fulfilled`: it used its one match. `expired` means time ran out, not success. Open a new session and use `inbox ls` or the agent's `list_listeners` to find recent completions without their IDs; `inbox ls --active` shows only open listeners. `inbox show` includes `untrusted_summary.issue_number` for a valid Issues delivery, even when the raw payload was too large to display. Redelivery of that same signed event returns `200` and the original event ID. When done, remove the webhook, close the test issue and stop the tunnel and gateway. To stop new intake early, use `inbox cancel <listener_id>` or `cancel_listener`.
 

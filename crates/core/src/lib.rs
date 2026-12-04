@@ -9,7 +9,7 @@ mod signed_json;
 mod wake;
 mod worker;
 
-pub use blueprint::{Blueprint, ListenRequest, WorkerSubscription};
+pub use blueprint::{Blueprint, ListenRequest, ManualSubscription, WorkerSubscription};
 pub use crypto::{MasterKey, generate_key};
 pub use dashboard::{ActivityQuery, ConnectionQuery, Dashboard};
 pub use manifest::MAX_MANIFEST_BYTES;

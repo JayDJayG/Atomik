@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription, crypto,
-    manifest, record,
+    Blueprint, Error, ListenRequest, MAX_BODY, ManualSubscription, MasterKey, Result,
+    WorkerSubscription, crypto, manifest, record,
 };
 
 #[derive(Clone)]
@@ -182,6 +182,10 @@ impl Registry {
             },
             delivery,
         })
+    }
+
+    pub fn listen_manual(&self, source: ManualSubscription, origin: &str) -> Result<Created> {
+        self.listen(source.0, origin)
     }
 
     /// Operator only: binds a consumer and returns private sender setup material.

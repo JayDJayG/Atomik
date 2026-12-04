@@ -30,6 +30,8 @@ enum Command {
     Start,
     /// Serve listener management tools over MCP stdio.
     Mcp,
+    /// Record matches for later inspection. Read a manual listener's JSON from stdin.
+    Listen,
     /// Open a private, read-only dashboard for an existing registry.
     Dashboard {
         /// Loopback port (0 selects an available port).
@@ -193,6 +195,11 @@ async fn main() -> Result<()> {
             return gateway::serve(registry, port).await;
         }
         Command::Mcp => return mcp::serve(registry, public_origin()?).await,
+        Command::Listen => {
+            let spec = serde_json::from_reader(std::io::stdin().lock())
+                .context("reading manual listener JSON from stdin")?;
+            serde_json::to_value(registry.listen_manual(spec, &public_origin()?)?)?
+        }
         Command::Ls { active, .. } => registry.list(!active)?,
         Command::Show { listener_id } => registry.get(&listener_id)?,
         Command::Setup {

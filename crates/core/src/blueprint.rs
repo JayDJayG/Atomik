@@ -166,6 +166,35 @@ impl From<WorkerSubscription> for ListenRequest {
     }
 }
 
+/// An operator's source subscription for manual inspection, never for a queue or wake profile.
+#[derive(Deserialize)]
+#[serde(try_from = "crate::signed_json::Unique")]
+pub struct ManualSubscription(pub(crate) ListenRequest);
+
+impl TryFrom<crate::signed_json::Unique> for ManualSubscription {
+    type Error = serde_json::Error;
+
+    fn try_from(input: crate::signed_json::Unique) -> serde_json::Result<Self> {
+        let Value::Object(mut fields) = input.0 else {
+            return Err(serde::de::Error::custom("expected a subscription object"));
+        };
+        let on_event = match fields.remove("on_event") {
+            None => "Review matching events in the inbox.".to_owned(),
+            Some(note) => String::deserialize(note)?,
+        };
+        if let Some(wake) = fields.remove("wake")
+            && wake != "manual"
+        {
+            return Err(serde::de::Error::custom("wake must be \"manual\""));
+        }
+        let source = WorkerSubscription::deserialize(Value::Object(fields))?;
+        Ok(Self(ListenRequest {
+            on_event,
+            ..source.into()
+        }))
+    }
+}
+
 impl ListenRequest {
     pub(crate) fn validate_wake(&self) -> Result<()> {
         if !self.allowed_tools.is_empty() {

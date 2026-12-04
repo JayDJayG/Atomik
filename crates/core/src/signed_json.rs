@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 // serde_json::Value normally keeps the last duplicate key. Never interpret an
 // ambiguous signed document differently from the service that produced it.
-struct Unique(Value);
+pub(crate) struct Unique(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {

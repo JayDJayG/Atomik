@@ -5,7 +5,8 @@ use std::{
 };
 
 use atomik_core::{
-    Delivery, DeliveryHeaders, Error, ListenRequest, MasterKey, Registry, generate_key,
+    Delivery, DeliveryHeaders, Error, ListenRequest, ManualSubscription, MasterKey, Registry,
+    generate_key,
 };
 use hmac::{Hmac, Mac};
 use rusqlite::Connection;
@@ -61,6 +62,110 @@ fn builtin_agent_receipts_and_discovery_do_not_disclose_credentials() {
             assert!(!text.contains(&secret) && !text.contains("whsec_") && !text.contains(&key));
         }
     }
+}
+
+#[test]
+fn manual_subscription_holds_a_signed_github_issue_without_a_consumer() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("inbox.db"), &generate_key().unwrap());
+    let source = serde_json::from_value(json!({
+        "blueprint":"github", "params":{"events":["issues"]}, "ttl":"2h", "max_events":2,
+        "filter":{"action":"opened","repository":"example/widget"}
+    }))
+    .unwrap();
+    let listener = db.listen_manual(source, "http://localhost").unwrap();
+    assert_eq!(listener.wake, "manual");
+    let id = &listener.listener_id;
+    let body = include_bytes!("../../cli/tests/fixtures/issues.opened.json");
+    let signature = sign(&db.setup_secret(id).unwrap(), body);
+    let headers = |event| DeliveryHeaders {
+        github_signature: Some(&signature),
+        github_delivery: Some("gh-manual-1"),
+        github_event: Some(event),
+        ..Default::default()
+    };
+    assert!(matches!(
+        db.deliver(id, headers("issues"), b"{}"),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        db.deliver(id, headers("push"), body),
+        Ok(Delivery::Skipped)
+    ));
+    let Delivery::Accepted { event_id } = db.deliver(id, headers("issues"), body).unwrap() else {
+        panic!("expected matching issue")
+    };
+    let details = db.get(id).unwrap();
+    assert_eq!(details["delivery"], json!({"mode":"manual"}));
+    assert_eq!(
+        details["configuration"]["on_event"],
+        "Review matching events in the inbox."
+    );
+    assert_eq!(details["event_count"], 1);
+    assert_eq!(details["max_events"], 2);
+    let event = &details["events"][0];
+    assert_eq!(event["event_id"], event_id);
+    assert_eq!(event["dispatch_status"], "held");
+    assert_eq!(event["untrusted_payload"]["issue"]["number"], 17);
+}
+
+#[test]
+fn manual_subscription_rejects_queue_wake_and_unknown_fields() {
+    for (field, value) in [
+        ("consumer", json!("recorder")),
+        ("delivery", json!({"mode":"worker","consumer":"recorder"})),
+        ("wake", json!("fresh")),
+        ("wake", json!("Manual")),
+        ("wake", Value::Null),
+        ("wake", json!({"manual":null})),
+        ("wake_profile", json!("build-summary@1")),
+        ("wake_profile", Value::Null),
+        ("allowed_tools", json!(["shell"])),
+        ("allowed_tools", json!([])),
+        ("max_event", json!(2)),
+        ("params", json!({"consumer":"recorder"})),
+        ("on_event", Value::Null),
+    ] {
+        let mut input = json!({"blueprint":"webhook"});
+        input[field] = value;
+        assert!(
+            serde_json::from_value::<ManualSubscription>(input).is_err(),
+            "{field}"
+        );
+    }
+    assert!(
+        serde_json::from_str::<ManualSubscription>(
+            r#"{"blueprint":"webhook","wake":"fresh","wake":"manual"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn manual_subscription_preserves_the_note_and_enforces_listener_limits() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("inbox.db"), &generate_key().unwrap());
+    let base =
+        json!({"blueprint":"webhook","on_event":"Review the release receipt.","wake":"manual"});
+    let listen =
+        |input| db.listen_manual(serde_json::from_value(input).unwrap(), "http://localhost");
+    for (field, value) in [
+        ("on_event", json!("  ")),
+        ("on_event", json!("x".repeat(4097))),
+        ("ttl", json!("8d")),
+        ("max_events", json!(101)),
+        ("filter", json!({"unknown":true})),
+        ("params", json!({"events":["issues"]})),
+    ] {
+        let mut input = base.clone();
+        input[field] = value;
+        assert!(matches!(listen(input), Err(Error::Invalid(_))), "{field}");
+    }
+    let created = listen(base).unwrap();
+    assert_eq!(
+        db.get(&created.listener_id).unwrap()["configuration"]["on_event"],
+        "Review the release receipt."
+    );
 }
 
 #[test]
