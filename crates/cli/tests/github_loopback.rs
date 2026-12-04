@@ -166,6 +166,113 @@ async fn github_check_suite_over_loopback() -> Result<()> {
     result.context("local GitHub test timed out")?
 }
 
+#[tokio::test]
+async fn github_hook_survives_public_base_url_change() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let key = atomik_core::generate_key()?;
+    let cmd = || inbox(dir.path(), &key);
+    let mut start = cmd();
+    start.arg("start").env("PORT", "0");
+    let ready = "Atomik gateway listening on http://";
+    let (mut gateway, old_addr) = start_local(&mut start, ready).await?;
+    let result = timeout(Duration::from_secs(30), async {
+        let old_origin = format!("http://{old_addr}");
+        operator(cmd().args(["worker", "add", "triage"]), None).await?;
+        let mut listen = cmd();
+        listen
+            .args(["worker", "listen", "triage"])
+            .env("PUBLIC_BASE_URL", &old_origin);
+        let spec = json!({"blueprint":"github","params":{"events":["issues"]},"max_events":3});
+        let created = operator(&mut listen, Some(spec.clone())).await?;
+        let id = created["listener_id"]
+            .as_str()
+            .context("missing listener ID")?;
+        let url = created["url"].as_str().context("missing hook URL")?;
+        let path = url
+            .strip_prefix(&old_origin)
+            .context("wrong original hook origin")?;
+        ensure!(path == format!("/l/{id}"), "wrong original hook path");
+        let hook = MockGitHub {
+            url,
+            secret: created["secret"]
+                .as_str()
+                .context("missing operator signing secret")?,
+        };
+        let issue: Value = serde_json::from_slice(include_bytes!("fixtures/issues.opened.json"))?;
+        let before = hook.send("issues", 1, &issue, 202).await?;
+        let before_id = before["event_id"]
+            .as_str()
+            .context("missing original event ID")?;
+
+        // Bind while the old port is occupied, then retire it before sending any retries.
+        let (replacement, new_addr) = start_local(&mut start, ready).await?;
+        std::mem::replace(&mut gateway, replacement).kill().await?;
+        ensure!(new_addr != old_addr, "gateway port did not change");
+        let new_origin = format!("http://{new_addr}");
+        listen.env("PUBLIC_BASE_URL", &new_origin);
+        let new_url = format!("{new_origin}{path}");
+        let moved = MockGitHub {
+            url: &new_url,
+            ..hook
+        };
+        let mut next_issue = issue.clone();
+        next_issue["issue"]["number"] = json!(18);
+        let accepted = moved.send("issues", 2, &next_issue, 202).await?;
+        let event_id = accepted["event_id"]
+            .as_str()
+            .context("missing replacement-origin event ID")?;
+        ensure!(
+            accepted["status"] == "accepted" && event_id != before_id,
+            "expected a new event receipt"
+        );
+        for (delivery, payload, expected_id) in [(1, &issue, before_id), (2, &next_issue, event_id)]
+        {
+            let retry = moved.send("issues", delivery, payload, 200).await?;
+            ensure!(
+                retry["status"] == "duplicate" && retry["event_id"] == expected_id,
+                "redelivery {delivery} lost its original receipt"
+            );
+        }
+
+        let shown = operator(cmd().args(["show", id]), None).await?;
+        let events = shown["events"]
+            .as_array()
+            .context("missing stored events")?;
+        ensure!(
+            shown["listener_id"] == id && shown["event_count"] == 2 && events.len() == 2,
+            "expected exactly two events on the original listener"
+        );
+        ensure!(
+            events
+                .iter()
+                .any(|e| e["event_id"] == event_id && e["untrusted_payload"] == next_issue),
+            "replacement-origin receipt does not identify the posted issue"
+        );
+        let list = operator(cmd().args(["ls", "--all"]), None).await?;
+        let listeners = list["listeners"]
+            .as_array()
+            .context("missing listener list")?;
+        ensure!(
+            listeners.len() == 1 && listeners[0]["listener_id"] == id,
+            "origin change created a listener"
+        );
+
+        let future = operator(&mut listen, Some(spec)).await?;
+        let future_id = future["listener_id"]
+            .as_str()
+            .context("missing new listener ID")?;
+        ensure!(
+            future_id != id && future["url"] == format!("{new_origin}/l/{future_id}"),
+            "new registration did not advertise the replacement origin"
+        );
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    gateway.kill().await?;
+    dir.close()?;
+    result.context("gateway origin change timed out")?
+}
+
 // This database belongs to the recording application, not Atomik.
 fn record_outcome(path: &Path, record: &EventRecord) -> Result<()> {
     let mut db = rusqlite::Connection::open(path)?;

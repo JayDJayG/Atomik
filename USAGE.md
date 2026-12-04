@@ -23,6 +23,8 @@ On subsequent starts, set the same database path and master key. The key is 64 h
 
 Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
 
+If only the public hostname changes, an active listener on the same registry keeps its `/l/<listener_id>` path and signing secret. Update the existing provider hook, then configure the new origin for future registrations. [Tunnel recovery and redelivery](GETTING_STARTED.md#if-nothing-shows-up).
+
 ## Observe events in the dashboard
 
 With the same `INBOX_DB_PATH` and `INBOX_MASTER_KEY` configured, run:

@@ -18,7 +18,7 @@ This plays both sides on your machine: a mock GitHub sends check results, and an
 
 ## 2. Start your own gateway
 
-For the live walkthrough, use a test repository with Issues enabled where you can manage webhooks. The agent route also needs a signed-in [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli); there's a CLI-only route below if you'd rather try it yourself.
+Before starting the listener's clock, confirm that **Issues** is enabled on a test repository and you can open **Settings > Webhooks > Add webhook**. Being able to open an issue doesn't by itself grant webhook management. If you lack access, ask a repository administrator to do the registration or use a repository you administer. The agent route also needs a signed-in [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli); there's a CLI-only route below.
 
 From the checkout, run `cargo install --locked --path ./crates/cli`. The installed command is **`inbox`**, not `atomik`. Check with `inbox --version`. If it isn't found, put Cargo's bin directory (normally `.cargo/bin` under your home directory) on `PATH`.
 
@@ -65,7 +65,7 @@ If your sender runs on this machine instead of GitHub, you can skip the tunnel a
 
 ## 4. Create one listener
 
-Choose **one** of the following routes. Both use the built-in `github` blueprint. Replace `OWNER/REPO` with the full name of your test repository, as GitHub spells it.
+Choose **one** route once the public `/healthz` works and the person who will register the hook is ready. The 30-minute TTL starts at **listener creation**, not when GitHub sends its setup ping. Replace `OWNER/REPO` with the full name of your test repository, as GitHub spells it.
 
 ### With an agent
 
@@ -142,10 +142,14 @@ See the [manifest reference](USAGE.md#install-a-blueprint-for-a-trusted-service)
 
 ## If nothing shows up
 
+Changing the tunnel does not change listener identity. If the **same registry and active listener** are still in use, edit the existing GitHub hook's **Payload URL**: replace only the origin, keep `/l/<listener_id>`, the existing **Secret**, and the event selection. Test the new origin's `/healthz` first. Set `PUBLIC_BASE_URL` in the CLI shell and restart the MCP client for **future** registrations. If a delivery failed while the tunnel was down, inspect GitHub's **Recent Deliveries** and explicitly redeliver the intended event while the listener can still accept it. Events that were never sent are not fetched retroactively.
+
+A timed-out, full, or cancelled listener, or a switch to an unrelated registry, requires a new listener, URL and built-in signing secret. Edit or remove the old GitHub hook yourself; local listener expiry never removes it.
+
 | What you see | What to check |
 |---|---|
 | `atomik` isn't available in the agent | In terminal B, check `inbox --version` and `inbox blueprint ls`, then relaunch Copilot there. New terminals don't inherit another terminal's registry settings. |
-| GitHub can't reach the URL | Check `/healthz` locally, then through the tunnel. If the origin changed, set `PUBLIC_BASE_URL` again, restart the MCP client, create a new listener, and update the webhook URL **and** secret. |
+| GitHub can't reach the URL | Check `/healthz` locally and through the tunnel. For an origin-only change, edit the existing hook as described above; do not rotate a working listener or signing secret. |
 | `401` on a delivery | GitHub needs this listener's signing secret, not the registry master key or worker token. For an installed blueprint, a `503` can mean the source key wasn't supplied to the gateway. |
 | `200` but no new event | Read the response: `skipped` means the event didn't match; `duplicate` means that delivery was already recorded. `inbox logs <listener_id>` shows the audit trail. |
 | `410` or an empty `inbox ls` | Use `inbox ls --all` (agent: `list_listeners` with `{"status":"all"}`). An expired or cancelled listener refuses new deliveries, but its recorded matches are still there. |
