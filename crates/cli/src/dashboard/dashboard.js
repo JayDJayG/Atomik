@@ -17,7 +17,8 @@ const state = {
 
 const auditActions = {
   "listener.created": ["Listener created", "Created", "A listener was registered."],
-  "listener.expired": ["Listener expired", "Expired", "This listener stopped accepting new events."],
+  "listener.fulfilled": ["Listener fulfilled", "Fulfilled", "The listener accepted its maximum number of matching events."],
+  "listener.expired": ["Listener expired", "Expired", "The listener's time limit elapsed before it reached its event limit."],
   "listener.cancelled": ["Listener cancelled", "Cancelled", "This listener stopped accepting new events."],
   "event.received": ["Request received", "Received", "A delivery reached this listener. Its outcome is not linked to this audit record."],
   "event.rejected": ["Request rejected", "Rejected", "Verification or validation failed. A more specific reason is not recorded here."],
@@ -73,8 +74,8 @@ function badge(text, tone = "") {
 
 function tone(status) {
   if (["event.rejected", "failed"].includes(status)) return "bad";
-  if (["event.skipped", "listener.expired", "listener.cancelled", "cancelled"].includes(status)) return "warn";
-  if (["event.matched", "worker.acknowledged", "delivered", "active", "enabled"].includes(status)) return "good";
+  if (["event.skipped", "listener.expired", "listener.cancelled", "expired", "cancelled"].includes(status)) return "warn";
+  if (["event.matched", "worker.acknowledged", "listener.fulfilled", "delivered", "active", "fulfilled", "enabled"].includes(status)) return "good";
   if (["worker.claimed", "wake.permit_issued", "sending"].includes(status)) return "info";
   return "";
 }
@@ -253,7 +254,7 @@ function renderOverviewConnections(items) {
     row.append(el("span", "preview-icon", "↘"));
     const copy = el("span", "preview-copy");
     copy.append(el("strong", "", item.source), el("small", "", deliveryName(item.delivery)));
-    row.append(copy, badge(item.status === "active" ? "Active" : item.status === "expired" ? "Expired" : "Cancelled", tone(item.status)));
+    row.append(copy, listenerBadge(item.status));
     return row;
   }));
 }
@@ -295,6 +296,10 @@ function filterText(filter) {
   return Object.entries(filter).map(([name, value]) => `${name} = ${JSON.stringify(value)}`).join(" · ");
 }
 
+function listenerBadge(status) {
+  return badge(status.charAt(0).toUpperCase() + status.slice(1), tone(status));
+}
+
 function connectionCard(item) {
   const card = el("article", "connection-card");
   const head = el("div", "connection-card-head");
@@ -302,14 +307,14 @@ function connectionCard(item) {
   const footer = el("div", "connection-card-footer");
   if (item.kind === "listener") {
     identity.append(el("h3", "connection-name", item.source), el("p", "connection-meta", item.listener_id));
-    head.append(identity, badge(item.status === "active" ? "Active" : item.status === "expired" ? "Expired" : "Cancelled", tone(item.status)));
+    head.append(identity, listenerBadge(item.status));
     card.append(head, flow([item.source, "Atomik listener", deliveryName(item.delivery)]));
     const policy = el("div", "policy-facts");
     if (item.events?.length) policy.append(policyFact("Events:", item.events.join(", ")));
     policy.append(policyFact("Listener filters:", item.filter && Object.keys(item.filter).length ? filterText(item.filter) : "None"));
     card.append(policy);
     const sourceNote = item.source_enabled ? "" : " · Source withdrawn";
-    footer.append(el("p", "", `${item.event_count} / ${item.max_events} events · Expires ${dateText(item.expires_at)}${sourceNote}`),
+    footer.append(el("p", "", `${item.event_count} / ${item.max_events} events · Deadline ${dateText(item.expires_at)}${sourceNote}`),
       connectionAction("View activity", () => showActivity({ direction: "incoming", q: item.listener_id })));
   } else if (item.kind === "source") {
     identity.append(el("h3", "connection-name", item.reference), el("p", "connection-meta", `${item.origin === "built-in" ? "Built-in" : "Operator-installed"} source blueprint`));

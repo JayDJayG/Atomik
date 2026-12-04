@@ -28,7 +28,7 @@ fn sign(key: &str, body: &[u8]) -> String {
 }
 
 #[test]
-fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
+fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_fulfillment() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     let key = generate_key().unwrap();
@@ -77,7 +77,7 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
     };
     assert!(matches!(db.deliver(id, new, body), Err(Error::Gone)));
     let result = db.get(id).unwrap();
-    assert_eq!(result["status"], "expired");
+    assert_eq!(result["status"], "fulfilled");
     assert_eq!(result["event_count"], 1);
     assert_eq!(result["events"][0]["dispatch_status"], "held");
     assert_eq!(result["events"][0]["untrusted_summary"]["branch"], "main");

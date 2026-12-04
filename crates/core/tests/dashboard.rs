@@ -26,6 +26,62 @@ fn connections(query: Value) -> ConnectionQuery {
 }
 
 #[test]
+fn listener_filters_distinguish_a_final_match_from_a_timeout() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let key = MasterKey::from_hex(&generate_key()?)?;
+    let db = Registry::open(&path, key.clone())?;
+    let matched_once = |max| -> atomik_core::Result<String> {
+        let listener = db.listen(
+            serde_json::from_value(
+                json!({"blueprint":"webhook","on_event":"Inspect","max_events":max}),
+            )
+            .unwrap(),
+            "http://localhost",
+        )?;
+        let signature = sign(listener.secret.as_deref().unwrap(), b"{}");
+        assert!(matches!(
+            db.deliver(
+                &listener.listener_id,
+                DeliveryHeaders {
+                    signature: Some(&signature),
+                    ..Default::default()
+                },
+                b"{}"
+            )?,
+            Delivery::Accepted { .. }
+        ));
+        Ok(listener.listener_id)
+    };
+    let full = matched_once(1)?;
+    let partial = matched_once(2)?;
+    Connection::open(&path)?.execute("UPDATE listeners SET expires_at=unixepoch()-1", [])?;
+
+    let dashboard = Dashboard::open(&path, key)?;
+    assert_eq!(dashboard.overview()?["active_listeners"], 0);
+    let sources = dashboard.connections(connections(json!({"kind":"sources","q":"webhook"})))?;
+    assert_eq!(sources["items"][0]["listeners"], 2);
+    assert_eq!(sources["items"][0]["active_listeners"], 0);
+    // The dashboard observes the elapsed TTL without writing its audit entry.
+    assert_eq!(db.cancel(&partial)?["status"], "expired");
+    for (id, status, action) in [
+        (&full, "fulfilled", "listener.fulfilled"),
+        (&partial, "expired", "listener.expired"),
+    ] {
+        assert_eq!(db.get(id)?["status"], status);
+        assert_eq!(db.logs(id)?[0]["action"], action);
+        let routes = dashboard.connections(connections(json!({"q":id})))?;
+        assert_eq!(routes["items"][0]["status"], status);
+        let filtered = dashboard.activity(activity(json!({"status":action})))?;
+        let items = filtered["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["listener_id"], id.as_str());
+        assert_eq!(items[0]["status"], action);
+    }
+    Ok(())
+}
+
+#[test]
 fn observes_real_handoffs_replies_and_failures_without_exposing_payloads() -> atomik_core::Result<()>
 {
     let dir = tempfile::tempdir().unwrap();

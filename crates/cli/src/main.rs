@@ -33,10 +33,13 @@ enum Command {
     },
     /// Generate a new master key. Save it securely before creating listeners.
     Keygen,
-    /// List active listeners (or include inactive listeners).
+    /// List recent listeners including successful completions; use --active for open listeners.
     Ls {
+        /// Compatibility alias for the default all-status listing.
         #[arg(long)]
         all: bool,
+        #[arg(long, conflicts_with = "all")]
+        active: bool,
     },
     /// Inspect a listener and its last ten verified, matched events.
     Show { listener_id: String },
@@ -178,7 +181,7 @@ async fn main() -> Result<()> {
             return gateway::serve(registry, port).await;
         }
         Command::Mcp => return mcp::serve(registry, public_origin()?).await,
-        Command::Ls { all } => registry.list(all)?,
+        Command::Ls { active, .. } => registry.list(!active)?,
         Command::Show { listener_id } => registry.get(&listener_id)?,
         Command::Logs { listener_id } => registry.logs(&listener_id)?,
         Command::Cancel { listener_id } => registry.cancel(&listener_id)?,

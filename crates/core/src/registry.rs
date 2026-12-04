@@ -71,6 +71,16 @@ fn stored_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|_| Error::Corrupt)
 }
 
+// The v1 schema stores both close reasons as 'expired'. The final match closes
+// intake atomically, so its frozen count also disambiguates historical audit rows.
+pub(crate) const LISTENER_STATUS_SQL: &str = "CASE
+    WHEN status='expired' AND event_count>=max_events THEN 'fulfilled'
+    WHEN status='active' AND expires_at<=unixepoch() THEN 'expired'
+    ELSE status END";
+pub(crate) const AUDIT_ACTION_SQL: &str = "CASE
+    WHEN a.action='listener.expired' AND l.event_count>=l.max_events THEN 'listener.fulfilled'
+    ELSE a.action END";
+
 pub(crate) fn audit(
     db: &Connection,
     listener: &str,
@@ -227,11 +237,11 @@ impl Registry {
     pub fn list(&self, all: bool) -> Result<Value> {
         self.expire()?;
         let db = self.connect()?;
-        let mut stmt = db.prepare(
-            "SELECT id,json_extract(spec,'$.blueprint'),status,event_count,max_events,
+        let mut stmt = db.prepare(&format!(
+            "SELECT id,json_extract(spec,'$.blueprint'),{LISTENER_STATUS_SQL} AS effective_status,event_count,max_events,
              strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners
-             WHERE ?1 OR status='active' ORDER BY rowid DESC LIMIT 101",
-        )?;
+             WHERE ?1 OR effective_status='active' ORDER BY rowid DESC LIMIT 101",
+        ))?;
         let mut items = stmt
             .query_map([all], |r| {
                 Ok(json!({
@@ -252,7 +262,7 @@ impl Registry {
         let mut db = self.connect()?;
         let tx = db.transaction()?;
         let (spec, status, count, max, expires, consumer): (String, String, u16, u16, String, Option<String>) = tx.query_row(
-            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners WHERE id=?1",
+            &format!("SELECT spec,{LISTENER_STATUS_SQL},event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners WHERE id=?1"),
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
         ).optional()?.ok_or(Error::NotFound)?;
         let configuration: Value = stored_json(&spec)?;
@@ -290,8 +300,8 @@ impl Registry {
     pub fn cancel(&self, id: &str) -> Result<Value> {
         let db = self.connect()?;
         let status: String = db.query_row(
-            "UPDATE listeners SET status=CASE WHEN status!='active' THEN status
-             WHEN expires_at<=unixepoch() THEN 'expired' ELSE 'cancelled' END WHERE id=?1 RETURNING status",
+            &format!("UPDATE listeners SET status=CASE WHEN status!='active' THEN status
+             WHEN expires_at<=unixepoch() THEN 'expired' ELSE 'cancelled' END WHERE id=?1 RETURNING {LISTENER_STATUS_SQL}"),
             [id], |r| r.get(0),
         ).optional()?.ok_or(Error::NotFound)?;
         Ok(json!({"listener_id":id, "status":status}))
@@ -299,7 +309,10 @@ impl Registry {
 
     pub fn logs(&self, id: &str) -> Result<Value> {
         let db = self.connect()?;
-        let mut stmt = db.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%SZ',at,'unixepoch'),action,event_id FROM audit WHERE listener_id=?1 ORDER BY rowid DESC LIMIT 100")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ',a.at,'unixepoch'),{AUDIT_ACTION_SQL},a.event_id
+             FROM audit a JOIN listeners l ON l.id=a.listener_id WHERE a.listener_id=?1 ORDER BY a.rowid DESC LIMIT 100"
+        ))?;
         let items = stmt.query_map([id], |r| Ok(json!({
             "at": r.get::<_,String>(0)?, "action": r.get::<_,String>(1)?, "event_id": r.get::<_,Option<String>>(2)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -506,18 +519,52 @@ mod tests {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
+    fn open_v1(path: &Path, key: &MasterKey) -> Result<Connection> {
+        let db = Connection::open(path)?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute(
+            "INSERT INTO registry_key VALUES (?1)",
+            [key.registry_tag().as_slice()],
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn legacy_full_listener_stays_fulfilled_after_its_deadline() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        let key = MasterKey::from_hex(&crate::generate_key()?)?;
+        let v1 = open_v1(&path, &key)?;
+        v1.execute_batch(
+            r#"
+            INSERT INTO listeners(id,spec,expires_at,max_events)
+                VALUES ('full','{"blueprint":"webhook","on_event":"Inspect"}',unixepoch()+60,1);
+            INSERT INTO events(id,listener_id,payload) VALUES ('old-match','full','{}');
+            INSERT INTO jobs(event_id,status) VALUES ('old-match','held');
+            UPDATE listeners SET event_count=1,status='expired' WHERE id='full';
+            UPDATE listeners SET expires_at=unixepoch()-1 WHERE id='full';
+        "#,
+        )?;
+        drop(v1);
+
+        let db = Registry::open(&path, key)?;
+        assert_eq!(db.get("full")?["status"], "fulfilled");
+        assert_eq!(db.list(true)?["listeners"][0]["status"], "fulfilled");
+        assert_eq!(db.list(false)?["listeners"], json!([]));
+        assert_eq!(db.cancel("full")?["status"], "fulfilled");
+        let logs = db.logs("full")?;
+        assert_eq!(logs.as_array().unwrap().len(), 1);
+        assert_eq!(logs[0]["action"], "listener.fulfilled");
+        Ok(())
+    }
+
     #[test]
     fn migration_keeps_past_and_future_matches_on_v1_listeners_manual() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v1.db");
         let key = MasterKey::from_hex(&crate::generate_key()?)?;
         let old_id = "lsn_before_upgrade";
-        let v1 = Connection::open(&path)?;
-        v1.execute_batch(include_str!("schema.sql"))?;
-        v1.execute(
-            "INSERT INTO registry_key VALUES (?1)",
-            [key.registry_tag().as_slice()],
-        )?;
+        let v1 = open_v1(&path, &key)?;
         v1.execute(
             "INSERT INTO listeners(id,spec,expires_at,max_events,event_count)
              VALUES (?1,?2,unixepoch()+3600,2,1)",

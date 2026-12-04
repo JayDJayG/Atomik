@@ -8,7 +8,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Blueprint, DeliveryTarget, Error, MasterKey, Result, manifest};
+use crate::{
+    Blueprint, DeliveryTarget, Error, MasterKey, Result, manifest,
+    registry::{AUDIT_ACTION_SQL, LISTENER_STATUS_SQL},
+};
 
 const PAGE_SIZE: u16 = 30;
 
@@ -187,10 +190,10 @@ impl Dashboard {
             Period::Week => 604_800,
         };
         let db = self.connect()?;
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "WITH activity AS (
                 SELECT 'audit' AS kind,a.rowid AS sort_id,a.at AS at,'incoming' AS direction,
-                    a.action AS status,json_extract(l.spec,'$.blueprint') AS connection,
+                    {AUDIT_ACTION_SQL} AS status,json_extract(l.spec,'$.blueprint') AS connection,
                     a.listener_id,a.event_id,NULL AS message_id,l.consumer AS actor,
                     NULL AS attempts,NULL AS http_status,NULL AS last_result
                 FROM audit a JOIN listeners l ON l.id=a.listener_id
@@ -209,7 +212,7 @@ impl Dashboard {
                     coalesce(listener_id,'') || ' ' || coalesce(event_id,'') || ' ' ||
                     coalesce(message_id,'') || ' ' || coalesce(actor,'')),lower(?4))>0)
             ORDER BY at DESC,kind DESC,sort_id DESC LIMIT ?5 OFFSET ?6",
-        )?;
+        ))?;
         let items = stmt
             .query_map(
                 params![
@@ -293,9 +296,8 @@ impl Dashboard {
                     .collect::<Result<Vec<_>>>()?
             }
             ConnectionKind::Listeners => {
-                let mut stmt = db.prepare(
-                    "SELECT l.id,json_extract(l.spec,'$.blueprint'),
-                        CASE WHEN l.status='active' AND l.expires_at<=unixepoch() THEN 'expired' ELSE l.status END,
+                let mut stmt = db.prepare(&format!(
+                    "SELECT l.id,json_extract(l.spec,'$.blueprint'),{LISTENER_STATUS_SQL},
                         NOT EXISTS(SELECT 1 FROM disabled_blueprints d WHERE d.reference=json_extract(l.spec,'$.blueprint')),
                         strftime('%Y-%m-%dT%H:%M:%SZ',l.created_at,'unixepoch'),
                         strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch'),
@@ -304,7 +306,7 @@ impl Dashboard {
                     FROM listeners l
                     WHERE instr(lower(l.id || ' ' || json_extract(l.spec,'$.blueprint') || ' ' || coalesce(l.consumer,'')),lower(?1))>0
                     ORDER BY l.rowid DESC LIMIT ?2 OFFSET ?3",
-                )?;
+                ))?;
                 let rows = stmt
                     .query_map(args, |r| {
                         Ok((
@@ -416,10 +418,10 @@ impl Dashboard {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| Error::Corrupt)?;
-        let mut stmt = tx.prepare(
-            "SELECT action,strftime('%Y-%m-%dT%H:%M:%SZ',at,'unixepoch')
-            FROM audit WHERE event_id=?1 ORDER BY rowid DESC LIMIT 101",
-        )?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {AUDIT_ACTION_SQL},strftime('%Y-%m-%dT%H:%M:%SZ',a.at,'unixepoch')
+            FROM audit a JOIN listeners l ON l.id=a.listener_id WHERE a.event_id=?1 ORDER BY a.rowid DESC LIMIT 101",
+        ))?;
         let mut timeline = stmt
             .query_map([id], |r| {
                 Ok(json!({"action":r.get::<_,String>(0)?,"at":r.get::<_,String>(1)?}))

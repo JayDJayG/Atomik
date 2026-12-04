@@ -24,6 +24,7 @@ struct ListenerId {
 #[serde(rename_all = "lowercase")]
 enum Status {
     #[default]
+    Recent,
     Active,
     All,
 }
@@ -96,14 +97,14 @@ impl Inbox {
     }
 
     #[tool(
-        description = "List up to 100 newest local listeners, active by default. Never returns signing secrets."
+        description = "Rediscover the 100 newest local listeners, including fulfilled and expired ones. Select status active to see only listeners accepting events. Never returns signing secrets."
     )]
     async fn list_listeners(
         &self,
         Parameters(input): Parameters<List>,
     ) -> Result<CallToolResult, ErrorData> {
         let db = self.db.clone();
-        run(move || db.list(matches!(input.status, Status::All))).await
+        run(move || db.list(!matches!(input.status, Status::Active))).await
     }
 
     #[tool(

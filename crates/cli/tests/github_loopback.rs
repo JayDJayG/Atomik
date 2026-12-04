@@ -128,8 +128,8 @@ async fn exercise(peer: &Peer<RoleClient>, origin: &str) -> Result<()> {
         .as_array()
         .context("missing stored events")?;
     ensure!(
-        stored["status"] == "expired" && stored["event_count"] == 1 && events.len() == 1,
-        "expected exactly one event on the consumed listener"
+        stored["status"] == "fulfilled" && stored["event_count"] == 1 && events.len() == 1,
+        "expected exactly one event on the fulfilled listener"
     );
     let event = &events[0];
     ensure!(

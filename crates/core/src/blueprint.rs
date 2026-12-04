@@ -64,11 +64,20 @@ impl Blueprint {
                 .and_then(Value::as_str)
                 .filter(|v| v.len() <= 256)
         };
-        Some(json!({
+        let mut summary = json!({
             "event":event, "repository":field("/repository/full_name"), "action":field("/action"),
             "branch":field("/check_suite/head_branch"), "commit":field("/check_suite/head_sha"),
             "conclusion":field("/check_suite/conclusion")
-        }))
+        });
+        if event == Some("issues")
+            && let Some(n) = payload
+                .pointer("/issue/number")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+        {
+            summary["issue_number"] = json!(n);
+        }
+        Some(summary)
     }
 }
 
