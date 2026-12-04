@@ -82,14 +82,13 @@ mod tests {
             hex::encode(master.registry_tag()),
             "f07c6f68b93aace00c1beec52cdf3606513f46cde8a0678082f14f869153bd3b"
         );
+        let example_secret = master.signing_secret("lsn_example");
+        // Check the prefix separately so the test vector doesn't look like a Stripe credential.
         assert_eq!(
-            master.signing_secret("lsn_example"),
-            "whsec_7d625c62de919e416e215806b8e85b1aff0283edd00c217d15ae8ebbe41b8818"
+            example_secret.strip_prefix("whsec_"),
+            Some("7d625c62de919e416e215806b8e85b1aff0283edd00c217d15ae8ebbe41b8818")
         );
-        assert_ne!(
-            master.signing_secret("lsn_other"),
-            master.signing_secret("lsn_example")
-        );
+        assert_ne!(master.signing_secret("lsn_other"), example_secret);
     }
 
     #[test]
