@@ -6,7 +6,7 @@ The **gateway** (`inbox start`) stays online to receive webhooks. A **listener**
 
 ## 1. Try it without an account
 
-Download the archive for your operating system and CPU from the [Atomik release](https://github.com/JayDJayG/Atomik/releases/latest), along with its SHA-256 checksum. On Windows run `Get-FileHash <archive> -Algorithm SHA256`; on macOS run `shasum -a 256 <archive>`; on Linux run `sha256sum <archive>`. Compare the complete digest to the checksum **before** extracting. Put `inbox.exe` (Windows) or `inbox` (Linux/macOS) on `PATH`. You do not need Git, Rust, an account, a public URL, or a database server.
+Download the archive for Windows x64, Linux x64, or macOS arm64 from the [Atomik v0.1.0 release](https://github.com/JayDJayG/Atomik/releases/tag/v0.1.0), along with its SHA-256 checksum. On Windows run `Get-FileHash <archive> -Algorithm SHA256`; on macOS run `shasum -a 256 <archive>`; on Linux run `sha256sum <archive>`. Compare the complete digest to the checksum **before** extracting. Put `inbox.exe` (Windows) or `inbox` (Linux/macOS) on `PATH`. You do not need Git, Rust, an account, a public URL, or a database server.
 
 ```shell
 inbox --version
@@ -18,7 +18,7 @@ The demo signs a local GitHub Issues fixture, delivers it over loopback, and pri
 **Building from source instead?** Install Git, [stable Rust and Cargo](https://rustup.rs/), and a C toolchain (on Windows, the Visual Studio C++ Build Tools). SQLite is bundled.
 
 ```shell
-git clone https://github.com/JayDJayG/Atomik.git
+git clone --branch v0.1.0 --depth 1 https://github.com/JayDJayG/Atomik.git
 cd Atomik
 cargo install --locked --path ./crates/cli
 inbox demo
