@@ -1,11 +1,12 @@
 use std::{net::Ipv4Addr, time::Duration};
 
-use atomik_core::{Delivery, Error, MAX_BODY, Registry};
+use atomik_core::{Delivery, Error, MAX_BODY, Registry, diagnostic::FRAME_LEN};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -77,13 +78,44 @@ async fn deliver(
     Ok((code, Json(receipt)))
 }
 
-pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
-    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let app = Router::new()
+async fn registry_probe(
+    State((db, port)): State<(Registry, u16)>,
+    body: Bytes,
+) -> Result<impl IntoResponse, StatusCode> {
+    let request: [u8; FRAME_LEN] = body
+        .as_ref()
+        .try_into()
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let proof = tokio::task::spawn_blocking(move || db.answer_probe(port, &request))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            ("cache-control", "no-store".to_owned()),
+            (crate::doctor::PROOF_HEADER, hex::encode(proof)),
+        ],
+    ))
+}
+
+pub(crate) fn router(registry: Registry, port: u16) -> Router {
+    Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            crate::doctor::PROBE_PATH,
+            post(registry_probe)
+                .layer(DefaultBodyLimit::max(FRAME_LEN))
+                .with_state((registry.clone(), port)),
+        )
         .route("/l/{id}", post(deliver))
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(registry.clone());
+        .with_state(registry)
+}
+
+pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let app = router(registry.clone(), socket.local_addr()?.port());
     eprintln!(
         "Atomik gateway listening on http://{}",
         socket.local_addr()?

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Blueprint, Error, ListenRequest, MAX_BODY, ManualSubscription, MasterKey, Result,
-    WorkerSubscription, crypto, manifest, record,
+    WorkerSubscription, crypto, diagnostic, manifest, record,
 };
 
 #[derive(Clone)]
@@ -168,6 +168,14 @@ impl Registry {
         db.busy_timeout(Duration::from_secs(2))?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(db)
+    }
+
+    pub fn answer_probe(
+        &self,
+        port: u16,
+        request: &[u8; diagnostic::FRAME_LEN],
+    ) -> Option<[u8; diagnostic::FRAME_LEN]> {
+        diagnostic::answer(&self.path, &self.key, port, request)
     }
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {

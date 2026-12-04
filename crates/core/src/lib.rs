@@ -1,6 +1,7 @@
 mod blueprint;
 mod crypto;
 mod dashboard;
+pub mod diagnostic;
 mod manifest;
 mod outbox;
 mod record;

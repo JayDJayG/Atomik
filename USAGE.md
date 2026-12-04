@@ -23,6 +23,8 @@ On subsequent starts, set the same database path and master key. The key is 64 h
 
 Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
 
+`INBOX_DB_PATH` must be absolute in every terminal. If you previously relied on the working directory default, point it to your existing `inbox.db` and reuse its key. `inbox doctor [listener_id]` checks that file without creating or migrating it, probes the local `PORT` (default 8787), and reports accepted signed-event evidence independently. `same_registry` means a gateway using the same key and canonical local path responded; `different_registry`, `unverified` and `unavailable` are not ready. An old receipt does not prove the gateway or tunnel is online today. If using a custom `PORT`, pass it to the MCP process as well.
+
 If only the public hostname changes, an active listener on the same registry keeps its `/l/<listener_id>` path and signing secret. Update the existing provider hook, then configure the new origin for future registrations. [Tunnel recovery and redelivery](GETTING_STARTED.md#if-nothing-shows-up).
 
 ## Observe events in the dashboard

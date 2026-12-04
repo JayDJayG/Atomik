@@ -1,4 +1,4 @@
-use atomik_core::{ListenRequest, Registry};
+use atomik_core::{ListenRequest, MasterKey, Registry};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -7,11 +7,22 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Clone)]
 struct Inbox {
     db: Registry,
     origin: String,
+    path: PathBuf,
+    key: MasterKey,
+    port: u16,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Diagnostic {
+    /// Omit for registry-wide evidence; supply a listener ID for a specific receipt check.
+    listener_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -61,6 +72,25 @@ async fn run<T: Serialize + Send + 'static>(
 
 #[tool_router]
 impl Inbox {
+    #[tool(
+        description = "Read-only local readiness: registry configuration, whether the gateway serves the same registry, and evidence of an accepted signed event. Does not verify public tunnel reachability. No secrets or filesystem paths are returned."
+    )]
+    async fn doctor(
+        &self,
+        Parameters(input): Parameters<Diagnostic>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let result = crate::doctor::check(
+            &self.path,
+            self.key.clone(),
+            self.port,
+            input.listener_id.as_deref(),
+        )
+        .await;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
+        )]))
+    }
+
     #[tool(
         description = "Create a short-lived listener. Manual: supply on_event and inspect with get_listener. For a fresh run, select an approved wake_profile and its exact installed blueprint; omit on_event. Give the human the ID, URL, expires_at and setup_hint. Never run the operator's private handoff command or ask for its output."
     )]
@@ -150,8 +180,20 @@ impl ServerHandler for Inbox {
     }
 }
 
-pub async fn serve(db: Registry, origin: String) -> anyhow::Result<()> {
-    let service = Inbox { db, origin };
+pub async fn serve(
+    db: Registry,
+    origin: String,
+    path: PathBuf,
+    key: MasterKey,
+    port: u16,
+) -> anyhow::Result<()> {
+    let service = Inbox {
+        db,
+        origin,
+        path,
+        key,
+        port,
+    };
     service
         .serve(rmcp::transport::stdio())
         .await?

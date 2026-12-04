@@ -45,7 +45,7 @@ export INBOX_MASTER_KEY
 read -rsp 'Saved Atomik master key: ' INBOX_MASTER_KEY; printf '\n'
 ```
 
-In **A**, run `inbox start` and leave it running. Open <http://127.0.0.1:8787/healthz> in a browser: it should say `ok`.
+In **A**, run `inbox start` and leave it running. In **B**, run `inbox doctor`. It checks the existing registry, whether the gateway on the local port is serving it, and whether a signed event has been recorded. No events yet is normal for a new registry. `/healthz` returning `ok` alone only means *a* gateway is reachable. These checks do not prove GitHub can reach your tunnel. The agent can run the read-only `doctor` tool too.
 
 ### Use a disposable registry for a live trial
 

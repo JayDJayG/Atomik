@@ -332,7 +332,7 @@ The shipped `fresh` adapter uses an empty temporary working directory, no tools,
 | Var | Default | Purpose |
 |---|---|---|
 | `PUBLIC_BASE_URL` | — (required) | e.g. tunnel URL |
-| `INBOX_DB_PATH` | `./inbox.db` | SQLite file |
+| `INBOX_DB_PATH` | required absolute path | SQLite file shared by local Atomik processes |
 | `INBOX_MASTER_KEY` | — (required) | 32-byte key for secret encryption |
 | `INBOX_OUTBOX_SECRET_<ALIAS>` | unset | Sender-only HMAC key for the destination's `secret_ref` |
 | `INBOX_TOOL_CEILING` | `""` | Comma list of tools any listener may grant |

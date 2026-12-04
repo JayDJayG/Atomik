@@ -1,5 +1,6 @@
 mod agent;
 mod dashboard;
+pub mod doctor;
 mod gateway;
 mod mcp;
 mod outbox;
@@ -32,6 +33,8 @@ enum Command {
     Mcp,
     /// Record matches for later inspection. Read a manual listener's JSON from stdin.
     Listen,
+    /// Check the selected registry, local gateway and signed delivery evidence without changing them.
+    Doctor { listener_id: Option<String> },
     /// Open a private, read-only dashboard for an existing registry.
     Dashboard {
         /// Loopback port (0 selects an available port).
@@ -177,24 +180,46 @@ async fn main() -> Result<()> {
     )?;
     let db = env::var_os("INBOX_DB_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("inbox.db"));
+        .filter(|path| path.is_absolute())
+        .context("set INBOX_DB_PATH to the absolute path of your registry; if you used the old ./inbox.db default, point to that existing file")?;
+    let gateway_port = || -> Result<u16> {
+        Ok(env::var_os("PORT")
+            .map(|p| p.to_string_lossy().parse::<u16>())
+            .transpose()
+            .context("PORT must be a TCP port number")?
+            .unwrap_or(8787))
+    };
+    if let Command::Doctor { listener_id } = command {
+        let report = doctor::check(&db, key, gateway_port()?, listener_id.as_deref()).await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if let Command::Dashboard { port } = command {
         let dashboard = atomik_core::Dashboard::open(&db, key)
             .with_context(|| format!("opening registry {} read-only", db.display()))?;
         return dashboard::serve(dashboard, port).await;
     }
-    let registry =
-        Registry::open(&db, key).with_context(|| format!("opening registry {}", db.display()))?;
+    let origin = if matches!(command, Command::Mcp) {
+        Some(public_origin()?)
+    } else {
+        None
+    };
+    let registry = Registry::open(&db, key.clone())
+        .with_context(|| format!("opening registry {}", db.display()))?;
     let result = match command {
         Command::Start => {
-            let port = env::var_os("PORT")
-                .map(|p| p.to_string_lossy().parse::<u16>())
-                .transpose()
-                .context("PORT must be a TCP port number")?
-                .unwrap_or(8787);
-            return gateway::serve(registry, port).await;
+            return gateway::serve(registry, gateway_port()?).await;
         }
-        Command::Mcp => return mcp::serve(registry, public_origin()?).await,
+        Command::Mcp => {
+            return mcp::serve(
+                registry,
+                origin.context("missing listener origin")?,
+                db,
+                key,
+                gateway_port()?,
+            )
+            .await;
+        }
         Command::Listen => {
             let spec = serde_json::from_reader(std::io::stdin().lock())
                 .context("reading manual listener JSON from stdin")?;
@@ -250,7 +275,10 @@ async fn main() -> Result<()> {
             }
             WorkerCommand::Serve { port } => return worker::serve(registry, port).await,
         },
-        Command::Keygen | Command::Agent { .. } | Command::Dashboard { .. } => unreachable!(),
+        Command::Keygen
+        | Command::Doctor { .. }
+        | Command::Agent { .. }
+        | Command::Dashboard { .. } => unreachable!(),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

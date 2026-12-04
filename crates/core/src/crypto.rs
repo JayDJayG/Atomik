@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 type Hmac256 = Hmac<Sha256>;
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| Error::Random)?;
     Ok(bytes)
@@ -34,9 +34,14 @@ impl MasterKey {
         Ok(Self(bytes))
     }
 
-    fn derive(&self, domain: &[u8], id: &str) -> [u8; 32] {
+    pub(crate) fn mac(&self, domain: &[u8]) -> Hmac256 {
         let mut mac = Hmac256::new_from_slice(&self.0).expect("HMAC accepts any key length");
         mac.update(domain);
+        mac
+    }
+
+    fn derive(&self, domain: &[u8], id: &str) -> [u8; 32] {
+        let mut mac = self.mac(domain);
         mac.update(id.as_bytes());
         mac.finalize().into_bytes().into()
     }
