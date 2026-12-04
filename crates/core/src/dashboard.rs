@@ -464,3 +464,31 @@ impl Dashboard {
         ).optional()?.ok_or(Error::MessageNotFound)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_final_page_does_not_advertise_an_empty_next_page() {
+        let rows: Vec<Value> = (30..60).map(Value::from).collect();
+        let last = page(rows.clone(), 30);
+        assert_eq!(last["has_more"], false);
+        let mut with_next = rows.clone();
+        with_next.push(60.into());
+        let more = page(with_next, 30);
+        assert_eq!(more["has_more"], true);
+        assert_eq!(more["items"], json!(rows));
+        assert_eq!(last["items"], more["items"]);
+        assert_eq!(more["offset"], 30);
+    }
+
+    #[test]
+    fn search_limit_counts_printable_characters_not_utf8_bytes() {
+        let full = "\u{00e9}".repeat(128);
+        assert!(validate_search(&full).is_ok());
+        for bad in [format!("{full}x"), "line\nbreak".into()] {
+            assert!(matches!(validate_search(&bad), Err(Error::Invalid(_))));
+        }
+    }
+}

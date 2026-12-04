@@ -291,3 +291,86 @@ fn valid_name(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(value: Value) -> ListenRequest {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn ttl_is_scaled_in_seconds_without_wrapping_or_exceeding_seven_days() {
+        let mut r = request(json!({"blueprint":"webhook"}));
+        assert_eq!(r.validate_source(None).unwrap(), 3600);
+        for (ttl, seconds) in [("1m", 60), ("2h", 7200), ("10080m", 604800), ("7d", 604800)] {
+            r.ttl = Some(ttl.into());
+            assert_eq!(r.validate_source(None).unwrap(), seconds, "{ttl}");
+        }
+        for ttl in ["0m", "10081m", "169h", "4294967295d", "1.5h", "60s", "1"] {
+            r.ttl = Some(ttl.into());
+            assert!(
+                matches!(r.validate_source(None), Err(Error::Invalid(_))),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_filters_distinguish_missing_null_and_different_scalar_types() {
+        let r = request(json!({"blueprint":"webhook","filter":{"$.build.code":0,"$.error":null}}));
+        r.validate_source(None).unwrap();
+        assert!(r.matches(None, &json!({"build":{"code":0},"error":null})));
+        for mismatch in [
+            json!({"build":{"code":0}}),
+            json!({"build":{"code":"0"},"error":null}),
+            json!({"build":{"code":false},"error":null}),
+            json!({"build.code":0,"error":null}),
+        ] {
+            assert!(!r.matches(None, &mismatch), "{mismatch}");
+        }
+    }
+
+    #[test]
+    fn check_suite_filters_never_match_another_requested_event() {
+        let mut r = request(
+            json!({"blueprint":"github","params":{"events":["check_suite","push"]},
+            "filter":{"branch":"main","conclusion":"success"}}),
+        );
+        let payload = json!({"check_suite":{"head_branch":"main","conclusion":"success"}});
+        r.validate_source(None).unwrap();
+        assert!(r.matches(Some("check_suite"), &payload));
+        assert!(!r.matches(Some("push"), &payload));
+        r.filter
+            .as_mut()
+            .unwrap()
+            .insert("event".into(), json!("push"));
+        assert!(matches!(r.validate_source(None), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn installed_references_require_a_canonical_positive_version() {
+        assert!(matches!(
+            Blueprint::try_from("my-ci@2".to_owned()),
+            Ok(Blueprint::Installed(_))
+        ));
+        for reference in [
+            "my-ci",
+            "my-ci@0",
+            "my-ci@02",
+            "my-ci@+2",
+            "my-ci@latest",
+            "github@1",
+            "webhook@1",
+        ] {
+            assert!(
+                matches!(
+                    Blueprint::try_from(reference.to_owned()),
+                    Err(Error::Invalid(_))
+                ),
+                "{reference}"
+            );
+        }
+    }
+}

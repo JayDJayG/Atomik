@@ -18,3 +18,8 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], 
 serde_json = { workspace = true, optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["time"], optional = true }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt"] }

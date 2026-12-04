@@ -147,3 +147,26 @@ pub async fn serve(db: Registry, origin: String) -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn registry_failures_are_tool_errors_not_transport_failures() {
+        let output = run(|| Err::<(), _>(atomik_core::Error::NotFound))
+            .await
+            .unwrap();
+        assert_eq!(output.is_error, Some(true));
+        assert_eq!(
+            output.content[0].as_text().unwrap().text,
+            "listener not found"
+        );
+        let result = run(|| Ok(json!({"listeners":[]}))).await.unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let value: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(value, json!({"listeners":[]}));
+    }
+}

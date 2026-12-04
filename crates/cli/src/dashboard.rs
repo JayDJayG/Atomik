@@ -180,3 +180,24 @@ pub async fn serve(dashboard: Dashboard, port: u16) -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_session_requires_a_single_valid_tag_for_this_key() {
+        let key = "test-dashboard-key";
+        let tag = hex::encode(mac(key).finalize().into_bytes());
+        let mut h = HeaderMap::new();
+        h.insert(SESSION_HEADER, tag.parse().unwrap());
+        assert!(authenticated(&h, key));
+        assert!(!authenticated(&h, "other-key"));
+        h.append(SESSION_HEADER, tag.parse().unwrap());
+        assert!(!authenticated(&h, key));
+        for invalid in [&tag[..62], &"zz".repeat(32)] {
+            h.insert(SESSION_HEADER, invalid.parse().unwrap());
+            assert!(!authenticated(&h, key));
+        }
+    }
+}

@@ -51,3 +51,36 @@ fn fresh_runs_require_a_pinned_operator_task_and_never_adopt_an_existing_listene
     db.disable_wake_profile("build-summary@1").unwrap();
     assert!(listen(base).is_err());
 }
+
+#[test]
+fn withdrawing_a_source_hides_only_profiles_pinned_to_that_version() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Registry::open(
+        dir.path().join("inbox.db"),
+        MasterKey::from_hex(&generate_key()?)?,
+    )?;
+    let mut source: Value =
+        serde_json::from_slice(include_bytes!("../../../examples/blueprints/build.json")).unwrap();
+    for version in [1, 2] {
+        source["version"] = json!(version);
+        let blueprint = db.install_blueprint(&serde_json::to_vec(&source).unwrap())?;
+        let profile = json!({"profile":format!("report@{version}"),"blueprint":blueprint,
+            "instruction":"Report the build result.","max_delay_seconds":60,"max_runs":2});
+        db.install_wake_profile(&serde_json::to_vec(&profile).unwrap())?;
+    }
+    assert_eq!(
+        db.list_wake_profiles()?["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    db.disable_blueprint("build@1")?;
+    assert_eq!(
+        db.list_wake_profiles()?["profiles"],
+        json!([{
+            "profile":"report@2","blueprint":"build@2","instruction":"Report the build result.","remaining":2
+        }])
+    );
+    Ok(())
+}

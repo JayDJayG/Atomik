@@ -264,3 +264,6 @@ impl WorkerClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 }
+
+#[cfg(test)]
+mod tests;

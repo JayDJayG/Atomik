@@ -151,3 +151,47 @@ pub enum OutboxState {
     Failed,
     Cancelled,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn publication(fields: Value) -> serde_json::Result<PublishRequest> {
+        serde_json::from_value(
+            json!({"destination":"build@1","idempotency_key":"run-5","fields":fields}),
+        )
+    }
+
+    #[test]
+    fn publish_fields_preserve_scalar_types_without_coercion() {
+        let m = publication(json!({"text":"001","delta":-1,"ready":false})).unwrap();
+        assert_eq!(m.fields["text"], FieldValue::String("001".into()));
+        assert_eq!(m.fields["delta"], FieldValue::Integer(-1));
+        assert_eq!(m.fields["ready"], FieldValue::Boolean(false));
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({"nested":1}),
+            json!(1.5),
+            json!(u64::MAX),
+        ] {
+            assert!(publication(json!({"value":invalid})).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn publish_fields_accept_sixteen_unique_names_but_no_duplicate_or_seventeenth() {
+        let mut fields = json!({});
+        for n in 0..16 {
+            fields[format!("field_{n}")] = json!(n);
+        }
+        assert_eq!(publication(fields.clone()).unwrap().fields.len(), 16);
+        fields["extra"] = json!(true);
+        assert!(publication(fields).is_err());
+        // Use the wire bytes; a Value would already have collapsed the repeated key.
+        let repeated =
+            r#"{"destination":"a@1","idempotency_key":"k","fields":{"ok":false,"ok":true}}"#;
+        assert!(serde_json::from_str::<PublishRequest>(repeated).is_err());
+    }
+}

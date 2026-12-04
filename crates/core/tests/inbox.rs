@@ -63,6 +63,11 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
     drop(db);
 
     let db = open(&path, &key);
+    // A known delivery key must not reveal the original receipt without a valid signature.
+    assert!(matches!(
+        db.deliver(id, headers("check_suite"), b"{}"),
+        Err(Error::Unauthorized)
+    ));
     assert!(
         matches!(db.deliver(id, headers("check_suite"), body), Ok(Delivery::Duplicate { event_id: duplicate }) if duplicate==event_id)
     );
@@ -293,4 +298,143 @@ fn only_operator_bound_webhooks_produce_worker_records() {
         json!({"type":"webhook"})
     );
     assert!(claim.record.delivery_id.is_none());
+}
+
+#[test]
+fn inspection_and_ingress_enforce_separate_byte_limits() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("inbox.db"), &generate_key().unwrap());
+    let l = db
+        .listen(
+            request(json!({"blueprint":"webhook","on_event":"Inspect","max_events":4})),
+            "http://localhost",
+        )
+        .unwrap();
+    let body = |bytes| {
+        let n = bytes - br#"{"note":""}"#.len();
+        let note = "\u{00e9}".repeat(n / 2) + &"x".repeat(n % 2);
+        serde_json::to_vec(&json!({"note":note})).unwrap()
+    };
+    let post = |body: &[u8]| {
+        db.deliver(
+            &l.listener_id,
+            DeliveryHeaders {
+                signature: Some(&sign(l.secret.as_deref().unwrap(), body)),
+                ..Default::default()
+            },
+            body,
+        )
+    };
+
+    for (size, omitted) in [(4096, false), (4097, true), (256 * 1024, true)] {
+        let raw = body(size);
+        assert_eq!(raw.len(), size);
+        assert!(matches!(post(&raw), Ok(Delivery::Accepted { .. })));
+        let inspected = db.get(&l.listener_id).unwrap();
+        let event = &inspected["events"][0];
+        assert_eq!(event["payload_omitted"], omitted);
+        assert_eq!(
+            event["untrusted_payload"],
+            if omitted {
+                Value::Null
+            } else {
+                serde_json::from_slice(&raw).unwrap()
+            }
+        );
+    }
+    assert!(matches!(post(&body(256 * 1024 + 1)), Err(Error::TooLarge)));
+    assert_eq!(db.get(&l.listener_id).unwrap()["event_count"], 3);
+}
+
+#[test]
+fn cancelling_a_listener_preserves_accepted_work_but_not_an_expired_lease() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let db = open(&path, &generate_key().unwrap());
+    let worker = db
+        .authorize_worker(&db.add_consumer("reader").unwrap())
+        .unwrap();
+    let listener = db
+        .listen_for(
+            "reader",
+            serde_json::from_value(json!({
+                "blueprint":"webhook","max_events":2
+            }))
+            .unwrap(),
+            "http://localhost",
+        )
+        .unwrap();
+    let signature = sign(listener.secret.as_deref().unwrap(), b"{}");
+    let post = |key| {
+        db.deliver(
+            &listener.listener_id,
+            DeliveryHeaders {
+                signature: Some(&signature),
+                idempotency_key: Some(key),
+                ..Default::default()
+            },
+            b"{}",
+        )
+    };
+    let Delivery::Accepted { event_id } = post("first").unwrap() else {
+        panic!("expected match")
+    };
+    db.cancel(&listener.listener_id).unwrap();
+    assert!(matches!(post("first"), Ok(Delivery::Duplicate { event_id: id }) if id == event_id));
+    assert!(matches!(post("second"), Err(Error::Gone)));
+
+    let first = worker.try_claim(60).unwrap().unwrap();
+    assert_eq!(first.record.event_id, event_id);
+    assert!(worker.try_claim(60).unwrap().is_none());
+    // Move just this lease into the past; the test doesn't depend on a timer.
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET lease_until_ms=0 WHERE event_id=?1",
+            [&event_id],
+        )
+        .unwrap();
+    let renewed = worker.try_claim(60).unwrap().unwrap();
+    assert_eq!(renewed.record.event_id, first.record.event_id);
+    assert_ne!(renewed.claim_token, first.claim_token);
+    assert!(matches!(
+        worker.acknowledge(&event_id, &first.claim_token),
+        Err(Error::InvalidClaim)
+    ));
+    worker.acknowledge(&event_id, &renewed.claim_token).unwrap();
+    assert!(worker.try_claim(60).unwrap().is_none());
+    assert_eq!(db.get(&listener.listener_id).unwrap()["event_count"], 1);
+}
+
+#[test]
+fn opening_a_foreign_or_future_registry_leaves_it_untouched() {
+    for version in [0, 999] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("CREATE TABLE notes(value TEXT); INSERT INTO notes VALUES ('keep');")
+            .unwrap();
+        raw.pragma_update(None, "user_version", version).unwrap();
+        let key = MasterKey::from_hex(&generate_key().unwrap()).unwrap();
+        assert!(matches!(Registry::open(&path, key), Err(Error::Invalid(_))));
+        assert_eq!(
+            raw.query_row("SELECT value FROM notes", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            version
+        );
+        assert_eq!(
+            raw.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+                [],
+                |r| r.get::<_, i32>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
 }

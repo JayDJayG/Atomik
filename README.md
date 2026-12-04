@@ -36,4 +36,14 @@ Look for `get_listener: one held event for commit` followed by the commit SHA. T
 
 For a real delivery, [start the gateway](USAGE.md#start-the-gateway) and [connect Copilot CLI](USAGE.md#using-atomik-with-github-copilot-cli).
 
+## Run the tests
+
+```shell
+cargo test --locked --workspace
+cargo test --locked -p atomik-worker --no-default-features
+node --test crates/cli/tests/dashboard.test.mjs
+```
+
+The workspace suite uses temporary registries and local fixtures. The second command checks the worker wire types without the HTTP client. Dashboard script tests use Node's built-in test runner and need no browser or npm install. The optional real-Copilot compatibility test is ignored by default.
+
 [MIT license](LICENSE)

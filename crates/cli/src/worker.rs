@@ -157,3 +157,30 @@ pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
     axum::serve(socket, app).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn broker_accepts_only_one_bearer_credential() {
+        let mut h = HeaderMap::new();
+        assert!(matches!(credential(&h), Err(Error::WorkerUnauthorized)));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic fixture"),
+        );
+        assert!(matches!(credential(&h), Err(Error::WorkerUnauthorized)));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture"),
+        );
+        assert_eq!(credential(&h).unwrap(), "fixture");
+        h.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer other"),
+        );
+        assert!(matches!(credential(&h), Err(Error::WorkerUnauthorized)));
+    }
+}

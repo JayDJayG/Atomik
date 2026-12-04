@@ -69,3 +69,51 @@ pub(crate) fn verify_hex(secret: &str, hex_mac: Option<&str>, body: &[u8]) -> bo
     mac.update(body);
     mac.verify_slice(&expected).is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_registries_and_listener_secrets_remain_readable_across_upgrades() {
+        let master = MasterKey::from_hex(&"00".repeat(32)).unwrap();
+        // Independent HMAC-SHA256 vectors for the v1 domain labels and a 32-byte zero key.
+        assert_eq!(
+            hex::encode(master.registry_tag()),
+            "f07c6f68b93aace00c1beec52cdf3606513f46cde8a0678082f14f869153bd3b"
+        );
+        assert_eq!(
+            master.signing_secret("lsn_example"),
+            "whsec_7d625c62de919e416e215806b8e85b1aff0283edd00c217d15ae8ebbe41b8818"
+        );
+        assert_ne!(
+            master.signing_secret("lsn_other"),
+            master.signing_secret("lsn_example")
+        );
+    }
+
+    #[test]
+    fn verifies_the_exact_bytes_in_the_configured_signature_format() {
+        // RFC 4231, test case 2.
+        let body = b"what do ya want for nothing?";
+        let digest = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        let prefixed = format!("sha256={digest}");
+        assert!(verify_hex("Jefe", Some(digest), body));
+        assert!(verify("Jefe", Some(&prefixed), body));
+        assert!(!verify("Jefe", Some(digest), body));
+        assert!(!verify_hex("Jefe", Some(&prefixed), body));
+        assert!(!verify(
+            "Jefe",
+            Some(&prefixed),
+            b"what do ya want for nothing?\n"
+        ));
+        for invalid in [
+            None,
+            Some("sha256="),
+            Some("sha256=not-hex"),
+            Some(&prefixed[..69]),
+        ] {
+            assert!(!verify("Jefe", invalid, body));
+        }
+    }
+}

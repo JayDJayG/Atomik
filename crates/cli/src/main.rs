@@ -119,10 +119,13 @@ fn read_policy(file: PathBuf) -> Result<Vec<u8>> {
 }
 
 fn public_origin() -> Result<String> {
-    let url = Url::parse(
-        &env::var("PUBLIC_BASE_URL")
-            .context("set PUBLIC_BASE_URL for the advertised webhook address")?,
-    )?;
+    let configured = env::var("PUBLIC_BASE_URL")
+        .context("set PUBLIC_BASE_URL for the advertised webhook address")?;
+    parse_public_origin(&configured)
+}
+
+fn parse_public_origin(configured: &str) -> Result<String> {
+    let url = Url::parse(configured)?;
     let local = matches!(url.host(), Some(url::Host::Domain("localhost")))
         || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
         || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
@@ -213,4 +216,32 @@ async fn main() -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertised_urls_use_a_canonical_https_or_loopback_origin() {
+        for (configured, expected) in [
+            ("https://EXAMPLE.org:443/", "https://example.org"),
+            ("http://localhost:8787/", "http://localhost:8787"),
+            ("http://127.0.0.2/", "http://127.0.0.2"),
+            ("http://[::1]:8787", "http://[::1]:8787"),
+        ] {
+            assert_eq!(parse_public_origin(configured).unwrap(), expected);
+        }
+        for invalid in [
+            "http://example.org",
+            "http://localhost.example.org",
+            "file:///tmp",
+            "https://user@example.org",
+            "https://example.org/events",
+            "https://example.org/?mode=test",
+            "https://example.org/#part",
+        ] {
+            assert!(parse_public_origin(invalid).is_err(), "{invalid}");
+        }
+    }
 }

@@ -445,3 +445,86 @@ pub(crate) fn disabled(db: &Connection, reference: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Manifest, ListenRequest, Value) {
+        let manifest = serde_json::from_value(json!({
+            "schema_version":1,"name":"weather","version":1,
+            "verify":{"scheme":"hmac-sha256","header":"X-Weather-Signature","secret_ref":"WEATHER"},
+            "event":{"path":"$.event","allow":["report"]},"delivery_id":"$.id",
+            "freshness":{"unix_seconds":"$.timestamp","max_age_seconds":60},
+            "fields":[{"name":"station","path":"$.station","type":"string","equals":"south"},
+                      {"name":"temperature","path":"$.degrees","type":"integer"}]
+        }))
+        .unwrap();
+        let listener = serde_json::from_value(json!({
+            "blueprint":"weather@1","filter":{"temperature":-3}
+        }))
+        .unwrap();
+        (
+            manifest,
+            listener,
+            json!({"timestamp":1000,"station":"south","degrees":-3,"notes":"not projected"}),
+        )
+    }
+
+    #[test]
+    fn freshness_includes_both_endpoints_but_rejects_stale_future_or_mistyped_times() {
+        let (m, r, mut payload) = fixture();
+        for timestamp in [940, 1000, 1030] {
+            payload["timestamp"] = json!(timestamp);
+            assert!(
+                m.project(&r, "report", &payload, 1000).unwrap().is_some(),
+                "{timestamp}"
+            );
+        }
+        for timestamp in [json!(939), json!(1031), json!("1000"), Value::Null] {
+            payload["timestamp"] = timestamp;
+            assert!(matches!(
+                m.project(&r, "report", &payload, 1000),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn projection_distinguishes_policy_mismatches_from_invalid_measurements() {
+        let (m, r, payload) = fixture();
+        let projected = m.project(&r, "report", &payload, 1000).unwrap().unwrap();
+        assert_eq!(
+            json!(projected),
+            json!({"type":"blueprint","blueprint":"weather@1","event":"report",
+            "fields":{"station":"south","temperature":-3}})
+        );
+        for (field, different) in [("station", json!("north")), ("degrees", json!(5))] {
+            let mut other = payload.clone();
+            other[field] = different;
+            assert!(
+                m.project(&r, "report", &other, 1000).unwrap().is_none(),
+                "{field}"
+            );
+        }
+        for invalid in [json!("-3"), json!(-3.5), json!(u64::MAX), Value::Null] {
+            let mut other = payload.clone();
+            other["degrees"] = invalid;
+            assert!(matches!(
+                m.project(&r, "report", &other, 1000),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn projected_text_is_bounded_in_bytes_not_characters() {
+        let limit = "\u{00e9}".repeat(128);
+        assert_eq!(
+            Kind::String.extract(&json!(limit)),
+            Some(FieldValue::String(limit.clone()))
+        );
+        assert_eq!(Kind::String.extract(&json!(format!("{limit}x"))), None);
+        assert_eq!(Kind::String.extract(&json!("first\nsecond")), None);
+    }
+}

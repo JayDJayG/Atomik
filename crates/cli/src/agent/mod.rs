@@ -135,3 +135,25 @@ pub async fn run(command: Command) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn host_retries_broker_interruptions_but_not_credential_or_input_errors() {
+        for (error, retry) in [
+            (ClientError::LeaseLost, true),
+            (ClientError::Timeout, true),
+            (ClientError::Status(StatusCode::SERVICE_UNAVAILABLE), true),
+            (ClientError::Status(StatusCode::NOT_FOUND), false),
+            (ClientError::Unauthorized, false),
+            (ClientError::Invalid("invalid fixture"), false),
+        ] {
+            let error = anyhow::Error::new(error).context("polling broker");
+            assert_eq!(transient(&error), retry, "{error:#}");
+        }
+        assert!(!transient(&anyhow::anyhow!("local journal failure")));
+    }
+}

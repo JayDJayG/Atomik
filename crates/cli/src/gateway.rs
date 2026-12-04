@@ -111,3 +111,32 @@ pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
     sweep.abort();
     Ok(result?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn optional_delivery_headers_distinguish_absence_from_ambiguous_values() {
+        let mut h = HeaderMap::new();
+        let name = "x-idempotency-key";
+        assert_eq!(header(&h, name).unwrap(), None);
+        h.insert(name, HeaderValue::from_static("run-10"));
+        assert_eq!(header(&h, name).unwrap(), Some("run-10"));
+        h.append(name, HeaderValue::from_static("run-10"));
+        assert!(matches!(header(&h, name), Err(Error::Invalid(_))));
+        h.insert(name, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(matches!(header(&h, name), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn conflicts_distinguish_a_lost_lease_from_a_changed_publication() {
+        let (status, Json(lease)) = failure(Error::InvalidClaim);
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, Json(publish)) = failure(Error::PublishConflict);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(publish["code"], "publish_conflict");
+        assert_ne!(lease["code"], publish["code"]);
+    }
+}

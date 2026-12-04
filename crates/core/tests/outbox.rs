@@ -13,6 +13,43 @@ fn message(key: &str) -> PublishRequest {
 }
 
 #[test]
+fn first_http_attempt_distinguishes_acceptance_retry_and_permanent_failure()
+-> atomik_core::Result<()> {
+    use OutboxState::{Delivered, Failed, Queued};
+    for (status, state) in [
+        (200, Delivered),
+        (299, Delivered),
+        (300, Failed),
+        (400, Failed),
+        (408, Queued),
+        (409, Failed),
+        (425, Queued),
+        (429, Queued),
+        (500, Queued),
+        (599, Queued),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Registry::open(
+            dir.path().join("outbox.db"),
+            MasterKey::from_hex(&generate_key()?)?,
+        )?;
+        db.install_destination(POLICY)?;
+        let producer = db.authorize_worker(&db.add_consumer("reporter")?)?;
+        db.grant_publish("reporter", DEST)?;
+        let m = message("build-1");
+        let id = producer.publish(&m)?.message_id;
+        let attempt = db.next_send()?.unwrap();
+        assert!(db.finish_send(&attempt, AttemptResult::Http(status))?);
+        let receipt = producer.publish(&m)?; // Retrying publication reads the outcome; it doesn't send again.
+        assert_eq!(receipt.message_id, id);
+        assert_eq!(receipt.state, state, "HTTP {status}");
+        assert_eq!(receipt.http_status, Some(status));
+        assert_eq!(receipt.attempts, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn operator_policies_cannot_configure_unprotected_or_credential_bearing_urls() {
     let dir = tempfile::tempdir().unwrap();
     let db = Registry::open(

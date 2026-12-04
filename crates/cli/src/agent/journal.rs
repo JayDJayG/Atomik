@@ -116,3 +116,67 @@ pub(super) fn show(path: &Path, id: &str) -> Result<Value> {
     .optional()?
     .context("no run for this event")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atomik_worker::{EventData, RECORD_VERSION};
+
+    fn event(id: &str, kind: &str) -> EventRecord {
+        EventRecord {
+            schema_version: RECORD_VERSION,
+            event_id: id.into(),
+            listener_id: "lsn_source".into(),
+            delivery_id: None,
+            received_at: "2026-01-01T00:00:00Z".into(),
+            data: EventData::Github { event: kind.into() },
+            missing_fields: vec![],
+            truncated_fields: vec![],
+        }
+    }
+
+    #[test]
+    fn redelivery_preserves_the_original_decision_and_pending_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("host.db");
+        let journal = Journal::open(&path, "fixture-host")?;
+        journal.record(&event("evt_first", "push"))?;
+        journal.record(&event("evt_next", "issues"))?;
+        journal.record(&event("evt_first", "later-copy"))?;
+        let (id, raw) = journal.next()?.unwrap();
+        assert_eq!(id, "evt_first");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw)?,
+            json!({"type":"github","event":"push"})
+        );
+        journal.set(&id, "succeeded", Some("done"))?;
+        drop(journal);
+
+        let reopened = Journal::open(&path, "fixture-host")?;
+        reopened.record(&event("evt_first", "push"))?;
+        assert_eq!(reopened.next()?.unwrap().0, "evt_next");
+        let receipt = show(&path, &id)?;
+        assert_eq!(receipt["state"], "succeeded");
+        assert_eq!(receipt["untrusted_detail"], "done");
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_owning_host_can_recover_an_interrupted_run() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("host.db");
+        let journal = Journal::open(&path, "first-host")?;
+        journal.record(&event("evt_running", "push"))?;
+        journal.set("evt_running", "running", None)?;
+        journal.record(&event("evt_pending", "issues"))?;
+        assert!(Journal::open(&path, "first-host").is_err());
+        drop(journal);
+        assert!(Journal::open(&path, "other-host").is_err());
+        assert_eq!(show(&path, "evt_running")?["state"], "running");
+
+        let recovered = Journal::open(&path, "first-host")?;
+        assert_eq!(show(&path, "evt_running")?["state"], "unknown");
+        assert_eq!(recovered.next()?.unwrap().0, "evt_pending");
+        Ok(())
+    }
+}

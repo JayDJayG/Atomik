@@ -76,3 +76,44 @@ pub(crate) fn object(bytes: &[u8]) -> Result<Value> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn duplicate_decoded_keys_are_rejected_even_inside_arrays() {
+        for document in [
+            r#"{"event":1,"event":2}"#,
+            r#"{"builds":[{"id":"one","\u0069d":"two"}]}"#,
+        ] {
+            assert!(
+                matches!(object(document.as_bytes()), Err(Error::Invalid(_))),
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_objects_can_reuse_keys_without_losing_scalar_types() {
+        let raw = br#"{"rows":[{"v":-1},{"v":18446744073709551615},{"v":1.5},{"v":null},{"v":true},{"v":"001"}]}"#;
+        assert_eq!(
+            object(raw).unwrap(),
+            json!({"rows":[
+                {"v":-1},{"v":u64::MAX},{"v":1.5},{"v":null},{"v":true},{"v":"001"}
+            ]})
+        );
+    }
+
+    #[test]
+    fn accepts_one_complete_object_not_a_scalar_array_or_stream() {
+        assert_eq!(object(b"  {} \n").unwrap(), json!({}));
+        for raw in ["null", "[]", "false", "{} {}", "{"] {
+            assert!(
+                matches!(object(raw.as_bytes()), Err(Error::Invalid(_))),
+                "{raw}"
+            );
+        }
+    }
+}

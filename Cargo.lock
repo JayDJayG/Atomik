@@ -112,6 +112,7 @@ dependencies = [
 name = "atomik-worker"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
  "http",
  "http-body-util",
