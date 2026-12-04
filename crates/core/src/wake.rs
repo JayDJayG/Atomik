@@ -12,6 +12,28 @@ use crate::{
 // ':' cannot occur in an operator-created worker name.
 pub(crate) const PREFIX: &str = "wake:";
 
+pub(crate) fn blocked_reason(
+    db: &Connection,
+    consumer: Option<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
+    let Some(profile) = consumer.and_then(|s| s.strip_prefix(PREFIX)) else {
+        return Ok(None);
+    };
+    db.query_row(
+        "SELECT disabled,remaining FROM wake_profiles WHERE reference=?1",
+        [profile],
+        |r| {
+            if r.get::<_, bool>(0)? {
+                Ok(Some("wake_profile_disabled"))
+            } else if r.get::<_, u32>(1)? == 0 {
+                Ok(Some("wake_budget_exhausted"))
+            } else {
+                Ok(None)
+            }
+        },
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {

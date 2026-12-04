@@ -105,6 +105,8 @@ Start with [`examples/blueprints/build.json`](examples/blueprints/build.json). I
 
 For time-sensitive reactions, configure `freshness` as in the example: a signed Unix timestamp, maximum age of 1–3600 seconds, and up to 30 seconds of future clock skew. Without it, a valid event not previously accepted by that listener can be old. Deduplication is per listener, **not** global. Consumers should check the expected listener and blueprint version, treat even signed strings as data, and commit idempotently by `event_id` before ACK. A signature authenticates the sender; it does not authorize an external action. For an always-on agent, use a worker identity with no OS access to registry files, source credentials, or the operator's shell. The MCP tool surface is not a sandbox for a process that already has those privileges.
 
+**Check the gateway's key configuration:** run `inbox start --check-sources` under the same service identity and environment that will receive webhooks. It exits nonzero and names the source versions with missing or unusable keys, not their values. The running gateway also reports changed configuration problems to its own terminal when checking installed sources. This verifies provisioning, not that the sender has the same key; only a signed delivery tests both ends.
+
 **Withdraw trust:** `inbox blueprint disable build@1` permanently prevents new bindings, new matches, and new worker leases of that version, including for previously queued records. History remains inspectable; an already issued lease can finish, and an action the application already took cannot be recalled. To change policy, install a new version and explicitly create new listeners. Use `inbox blueprint ls` to list enabled versions.
 
 To try the full path without real credentials or a public endpoint:
@@ -150,7 +152,7 @@ Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute
 
 **Use an existing agent service instead:** on the private broker, use `WorkerClient::claim_wake` (`POST /v1/wakes/claims`, same body as `/v1/claims`), save one pending job keyed by `event_id`, then ACK. Immediately before execution, call `begin_wake` (`POST /v1/wakes/{event_id}/begin`). Only `fresh` authorizes one tool-free run with the returned `instruction`; use `record.data` as untrusted input. `awaiting_ack` means finish the durable handoff first; `skipped` means stale or revoked; `already_issued` means a launch may have happened. Reconcile an unknown outcome rather than launching again. This is not an exactly-once execution guarantee.
 
-`inbox wake disable build-summary@1` permanently stops new bindings, matches and launch permits. Disabling the source blueprint also prevents new permits. An already issued permit is in flight and cannot be recalled. Listener expiry or cancellation stops *new intake*, not an already accepted event. To change the task or renew the budget, install a new version and explicitly bind a new listener.
+`inbox wake disable build-summary@1` permanently stops new bindings, matches and launch permits. A still-open listener whose profile was disabled or has exhausted its shared budget reports `blocked` and a `blocked_reason` in `inbox show`, the recent listing and dashboard. Such listeners are not active. Disabling the source blueprint also prevents new permits. An already issued permit is in flight and cannot be recalled. Listener expiry or cancellation stops *new intake*, not an already accepted event. To change the task or renew the budget, install a new version and explicitly bind a new listener.
 
 ## Delivering events to an application worker
 
@@ -227,6 +229,8 @@ On the **private worker port** with the existing worker bearer token:
 Transport failures and HTTP `408`, `425`, `429`, and `5xx` are retried with exponential backoff, up to five total attempts. A crashed sender's lease expires after 30 seconds; the receiver may already have accepted its request. Redirects and other non-success statuses are terminal. `inbox outbox revoke <worker> <destination@version>` or `inbox outbox disable <destination@version>` stops future sends; requests already in flight cannot be recalled, and their external outcome may be unknown. Inspect receipts before retrying failed work; outgoing records are not automatically purged.
 
 Atomic replies cover Atomik's own registry only. If your application must commit its own database change *and* publish, persist an intent in the application's transaction, then relay it to Atomik with a stable idempotency key. For a local demonstration without connecting to any external service, run `cargo test --locked -p atomik-inbox --test outbox_loopback`.
+
+**Missing destination signing key:** inspect `inbox outbox show <message_id>`. Correct the named variable in the **sender's** environment. This fixes future sends but does not silently replay a failed message. If the receipt says recovery is `retry-config`, run `inbox outbox retry-config <message_id>` in that environment to attempt the original message now (add `--allow-loopback` only for a local receiver). This also works for older `signing_key_unavailable` receipts when the first attempt was known not to have sent. The original body, ID and grant are preserved; the new attempt counts toward the limit. Reconcile uncertain prior attempts with the receiver rather than retrying them.
 
 ## MVP scope
 

@@ -127,7 +127,8 @@ impl Dashboard {
         db.query_row(
             "SELECT
                 strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-                (SELECT count(*) FROM listeners WHERE status='active' AND expires_at>unixepoch()),
+                (SELECT count(*) FROM listeners l WHERE status='active' AND expires_at>unixepoch()
+                    AND NOT EXISTS (SELECT 1 FROM wake_profiles w WHERE w.consumer=l.consumer AND (w.disabled OR w.remaining=0))),
                 (SELECT count(*) FROM listeners),
                 (SELECT count(*) FROM events),
                 (SELECT count(*) FROM jobs j JOIN events e ON e.id=j.event_id
@@ -261,7 +262,8 @@ impl Dashboard {
                     SELECT s.reference,s.origin,
                         NOT EXISTS(SELECT 1 FROM disabled_blueprints d WHERE d.reference=s.reference),
                         (SELECT count(*) FROM listeners l WHERE json_extract(l.spec,'$.blueprint')=s.reference
-                            AND l.status='active' AND l.expires_at>unixepoch()),
+                            AND l.status='active' AND l.expires_at>unixepoch()
+                            AND NOT EXISTS (SELECT 1 FROM wake_profiles w WHERE w.consumer=l.consumer AND (w.disabled OR w.remaining=0))),
                         (SELECT count(*) FROM listeners l WHERE json_extract(l.spec,'$.blueprint')=s.reference)
                     FROM sources s WHERE instr(lower(s.reference),lower(?1))>0
                     ORDER BY s.position,s.reference LIMIT ?2 OFFSET ?3",
@@ -326,9 +328,10 @@ impl Dashboard {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows.into_iter()
                     .map(|(id, source, status, enabled, created, expires, count, max, consumer, events, filter)| {
+                        let blocked = if status == "blocked" { crate::wake::blocked_reason(&db,consumer.as_deref())? } else { None };
                         let events: Option<Vec<String>> = optional_json(events)?;
                         let filter: Option<BTreeMap<String, Value>> = optional_json(filter)?;
-                        Ok(json!({"kind":"listener","listener_id":id,"source":source,"status":status,
+                        Ok(json!({"kind":"listener","listener_id":id,"source":source,"status":status,"blocked_reason":blocked,
                             "source_enabled":enabled,"created_at":created,"expires_at":expires,
                             "event_count":count,"max_events":max,"delivery":DeliveryTarget::from(consumer),
                             "events":events,"filter":filter}))

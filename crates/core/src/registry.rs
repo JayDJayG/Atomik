@@ -89,6 +89,8 @@ fn stored_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 pub(crate) const LISTENER_STATUS_SQL: &str = "CASE
     WHEN status='expired' AND event_count>=max_events THEN 'fulfilled'
     WHEN status='active' AND expires_at<=unixepoch() THEN 'expired'
+    WHEN status='active' AND EXISTS (SELECT 1 FROM wake_profiles wp
+        WHERE wp.reference=json_extract(spec,'$.wake_profile') AND (wp.disabled OR wp.remaining=0)) THEN 'blocked'
     ELSE status END";
 pub(crate) const AUDIT_ACTION_SQL: &str = "CASE
     WHEN a.action='listener.expired' AND l.event_count>=l.max_events THEN 'listener.fulfilled'
@@ -134,15 +136,7 @@ impl Registry {
                     [registry.key.registry_tag().as_slice()],
                 )?;
             }
-            1..=crate::SCHEMA_VERSION => {
-                let tag: Vec<u8> =
-                    tx.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
-                if tag.as_slice() != registry.key.registry_tag() {
-                    return Err(Error::Invalid(
-                        "INBOX_MASTER_KEY does not match this registry",
-                    ));
-                }
-            }
+            1..=crate::SCHEMA_VERSION => registry.verify_key(&tx)?,
             _ => return Err(Error::Invalid("unsupported registry schema version")),
         }
         if version < 2 {
@@ -176,6 +170,16 @@ impl Registry {
         request: &[u8; diagnostic::FRAME_LEN],
     ) -> Option<[u8; diagnostic::FRAME_LEN]> {
         diagnostic::answer(&self.path, &self.key, port, request)
+    }
+
+    pub(crate) fn verify_key(&self, db: &Connection) -> Result<()> {
+        let tag: Vec<u8> = db.query_row("SELECT tag FROM registry_key", [], |r| r.get(0))?;
+        if tag.as_slice() != self.key.registry_tag() {
+            return Err(Error::Invalid(
+                "INBOX_MASTER_KEY does not match this registry",
+            ));
+        }
+        Ok(())
     }
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
@@ -310,11 +314,18 @@ impl Registry {
         ))?;
         let mut items = stmt
             .query_map([all], |r| {
+                let status: String = r.get(2)?;
+                let consumer: Option<String> = r.get(6)?;
+                let blocked = if status == "blocked" {
+                    crate::wake::blocked_reason(&db, consumer.as_deref())?
+                } else {
+                    None
+                };
                 Ok(json!({
                     "listener_id": r.get::<_,String>(0)?, "blueprint": r.get::<_,String>(1)?,
-                    "status": r.get::<_,String>(2)?, "event_count": r.get::<_,u16>(3)?,
+                    "status": status, "blocked_reason":blocked, "event_count": r.get::<_,u16>(3)?,
                     "max_events": r.get::<_,u16>(4)?, "expires_at": r.get::<_,String>(5)?,
-                    "delivery": DeliveryTarget::from(r.get::<_,Option<String>>(6)?),
+                    "delivery": DeliveryTarget::from(consumer),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -332,6 +343,11 @@ impl Registry {
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
         ).optional()?.ok_or(Error::NotFound)?;
         let configuration: Value = stored_json(&spec)?;
+        let blocked = if status == "blocked" {
+            crate::wake::blocked_reason(&tx, consumer.as_deref())?
+        } else {
+            None
+        };
         let raw_allowed = matches!(
             configuration["blueprint"].as_str(),
             Some("github" | "webhook")
@@ -358,7 +374,7 @@ impl Registry {
                 "payload_omitted":payload.is_none(), "untrusted_payload":payload.as_deref().map(stored_json::<Value>).transpose()?}));
         }
         Ok(
-            json!({"listener_id":id, "configuration":configuration, "status":status,
+            json!({"listener_id":id, "configuration":configuration, "status":status, "blocked_reason":blocked,
             "event_count":count, "max_events":max, "expires_at":expires, "events":events,"delivery":DeliveryTarget::from(consumer)}),
         )
     }
@@ -567,7 +583,13 @@ impl Registry {
         };
         if let Some(profile) = &request.wake_profile
             && tx.execute("UPDATE wake_profiles SET remaining=remaining-1 WHERE reference=?1 AND disabled=0 AND remaining>0", [profile])? == 0 {
-            return delivery_audit::deny(tx, id, "event.inactive", delivery_audit::WAKE_PROFILE, Error::Gone);
+            let disabled: bool = tx.query_row("SELECT disabled FROM wake_profiles WHERE reference=?1",[profile],|row| row.get(0))?;
+            let (reason, error) = if disabled {
+                (delivery_audit::WAKE_DISABLED, Error::WakeDisabled)
+            } else {
+                (delivery_audit::WAKE_EXHAUSTED, Error::WakeBudgetExhausted)
+            };
+            return delivery_audit::deny(tx, id, "event.inactive", reason, error);
         }
         let event_id = crypto::new_id("evt")?;
         let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)

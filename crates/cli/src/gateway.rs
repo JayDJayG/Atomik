@@ -16,7 +16,7 @@ pub(crate) type ApiError = (StatusCode, Json<Value>);
 pub(crate) fn failure(error: Error) -> ApiError {
     let status = match error {
         Error::NotFound | Error::MessageNotFound => StatusCode::NOT_FOUND,
-        Error::Gone => StatusCode::GONE,
+        Error::Gone | Error::WakeDisabled | Error::WakeBudgetExhausted => StatusCode::GONE,
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::Unauthorized | Error::WorkerUnauthorized => StatusCode::UNAUTHORIZED,
         Error::InvalidClaim | Error::PublishConflict => StatusCode::CONFLICT,
@@ -29,6 +29,10 @@ pub(crate) fn failure(error: Error) -> ApiError {
     let mut body = json!({"error":error.to_string()});
     if matches!(error, Error::PublishConflict) {
         body["code"] = json!("publish_conflict");
+    } else if matches!(error, Error::WakeDisabled) {
+        body["code"] = json!("wake_profile_disabled");
+    } else if matches!(error, Error::WakeBudgetExhausted) {
+        body["code"] = json!("wake_budget_exhausted");
     }
     (status, Json(body))
 }
@@ -122,14 +126,29 @@ pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
     );
     let sweep = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut last_missing = Vec::new();
         loop {
             interval.tick().await;
             let db = registry.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || db.expire()).await,
-                Ok(Ok(_))
-            ) {
-                eprintln!("Atomik: listener expiry sweep failed");
+            match tokio::task::spawn_blocking(move || {
+                db.expire()?;
+                db.unconfigured_sources()
+            })
+            .await
+            {
+                Ok(Ok(missing)) if missing != last_missing => {
+                    if missing.is_empty() {
+                        eprintln!("Atomik: all enabled source signing keys are configured");
+                    } else {
+                        eprintln!(
+                            "Atomik: missing or invalid gateway signing keys for: {}",
+                            missing.join(", ")
+                        );
+                    }
+                    last_missing = missing;
+                }
+                Ok(Ok(_)) => {}
+                _ => eprintln!("Atomik: gateway maintenance check failed"),
             }
         }
     });

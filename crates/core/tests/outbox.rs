@@ -1,4 +1,8 @@
-use atomik_core::{AttemptResult, DeliveryHeaders, Error, MasterKey, Registry, generate_key};
+use std::path::Path;
+
+use atomik_core::{
+    AttemptResult, DeliveryHeaders, Error, MasterKey, Registry, WorkerQueue, generate_key,
+};
 use atomik_worker::{AckRequest, FieldValue, OutboxState, PublishRequest};
 use hmac::{Hmac, Mac};
 use rusqlite::Connection;
@@ -10,6 +14,14 @@ const DEST: &str = "build-status@1";
 
 fn message(key: &str) -> PublishRequest {
     serde_json::from_value(json!({"destination":DEST,"idempotency_key":key,"fields":{"commit":"abc123","passed":true}})).unwrap()
+}
+
+fn granted(path: &Path) -> atomik_core::Result<(Registry, WorkerQueue)> {
+    let db = Registry::open(path, MasterKey::from_hex(&generate_key()?)?)?;
+    db.install_destination(POLICY)?;
+    let producer = db.authorize_worker(&db.add_consumer("reporter")?)?;
+    db.grant_publish("reporter", DEST)?;
+    Ok((db, producer))
 }
 
 #[test]
@@ -29,13 +41,7 @@ fn first_http_attempt_distinguishes_acceptance_retry_and_permanent_failure()
         (599, Queued),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let db = Registry::open(
-            dir.path().join("outbox.db"),
-            MasterKey::from_hex(&generate_key()?)?,
-        )?;
-        db.install_destination(POLICY)?;
-        let producer = db.authorize_worker(&db.add_consumer("reporter")?)?;
-        db.grant_publish("reporter", DEST)?;
+        let (db, producer) = granted(&dir.path().join("outbox.db"))?;
         let m = message("build-1");
         let id = producer.publish(&m)?.message_id;
         let attempt = db.next_send()?.unwrap();
@@ -45,7 +51,131 @@ fn first_http_attempt_distinguishes_acceptance_retry_and_permanent_failure()
         assert_eq!(receipt.state, state, "HTTP {status}");
         assert_eq!(receipt.http_status, Some(status));
         assert_eq!(receipt.attempts, 1);
+        assert!(
+            db.operator_outbox_receipt(&id)?
+                .get("configuration_blocked")
+                .is_none()
+        );
+        assert!(
+            matches!(db.retry_config(&id), Err(Error::Invalid(reason)) if reason.contains("requires a failed signing_key_unavailable"))
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn retry_config_refuses_history_before_the_missing_key() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let (db, producer) = granted(&path)?;
+    let raw = Connection::open(path)?;
+    // Both an unanswered lease and a recorded transport failure can hide an accepted POST.
+    for (key, expired) in [("lost-lease", true), ("lost-response", false)] {
+        let id = producer.publish(&message(key))?.message_id;
+        let first = db.next_send()?.unwrap();
+        if expired {
+            raw.execute(
+                "UPDATE outbox_messages SET lease_until=0 WHERE id=?1",
+                [&id],
+            )?;
+        } else {
+            assert!(db.finish_send(&first, AttemptResult::Transport)?);
+            raw.execute("UPDATE outbox_messages SET due=0 WHERE id=?1", [&id])?;
+        }
+        let second = db.next_send()?.unwrap();
+        assert!(db.finish_send(&second, AttemptResult::NotConfigured)?);
+        let before = db.operator_outbox_receipt(&id)?;
+        assert_eq!(before["attempts"], 2);
+        assert_eq!(
+            before["configuration_blocked"]["recovery"],
+            "reconcile-prior-attempts"
+        );
+        assert!(
+            matches!(db.retry_config(&id), Err(Error::Invalid(reason)) if reason.contains("prior sends"))
+        );
+        assert_eq!(db.operator_outbox_receipt(&id)?, before);
+        assert!(db.next_send()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawn_grants_cannot_revive_config_blocked_receipts() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let (db, producer) = granted(&path)?;
+    let other = db.authorize_worker(&db.add_consumer("other")?)?;
+    db.grant_publish("other", DEST)?;
+    let blocked = |worker: &WorkerQueue, key| -> atomik_core::Result<String> {
+        let id = worker.publish(&message(key))?.message_id;
+        assert!(db.finish_send(&db.next_send()?.unwrap(), AttemptResult::NotConfigured)?);
+        Ok(id)
+    };
+    let id = blocked(&producer, "one")?;
+    let other_id = blocked(&other, "one")?;
+    db.revoke_publish("reporter", DEST)?;
+    db.grant_publish("reporter", DEST)?;
+    assert_eq!(db.outbox_receipt(&id)?.state, OutboxState::Cancelled);
+    assert!(db.retry_config(&id).is_err());
+    db.grant_publish("other", DEST)?; // No-op, not a new grant.
+    assert_eq!(
+        db.operator_outbox_receipt(&other_id)?["configuration_blocked"]["recovery"],
+        "retry-config"
+    );
+
+    // Pre-upgrade revocation removed the grant but did not cancel failed receipts.
+    let legacy = blocked(&producer, "legacy")?;
+    Connection::open(path)?.execute(
+        "DELETE FROM publish_grants WHERE producer='reporter' AND destination=?1",
+        [DEST],
+    )?;
+    assert!(matches!(
+        db.retry_config(&legacy),
+        Err(Error::PublishForbidden)
+    ));
+    assert_eq!(
+        db.operator_outbox_receipt(&legacy)?["configuration_blocked"]["recovery"],
+        "permission-withdrawn"
+    );
+    db.grant_publish("reporter", DEST)?;
+    assert_eq!(db.outbox_receipt(&legacy)?.state, OutboxState::Cancelled);
+
+    db.disable_destination(DEST)?;
+    assert_eq!(db.outbox_receipt(&other_id)?.state, OutboxState::Cancelled);
+    assert!(db.retry_config(&other_id).is_err());
+    assert!(db.next_send()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retry_config_checks_registry_and_stored_message_identity() -> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let (db, producer) = granted(&path)?;
+    let id = producer.publish(&message("one"))?.message_id;
+    assert!(db.finish_send(&db.next_send()?.unwrap(), AttemptResult::NotConfigured)?);
+    let raw = Connection::open(path)?;
+    for field in ["message_id", "destination", "event"] {
+        raw.execute(
+            "UPDATE outbox_messages SET body=json_set(body, ?1, 'other') WHERE id=?2",
+            (format!("$.{field}"), &id),
+        )?;
+        assert!(matches!(db.retry_config(&id), Err(Error::Corrupt)));
+        let original = match field {
+            "message_id" => &id,
+            "destination" => DEST,
+            _ => "build.summary",
+        };
+        raw.execute(
+            "UPDATE outbox_messages SET body=json_set(body, ?1, ?2) WHERE id=?3",
+            (format!("$.{field}"), original, &id),
+        )?;
+    }
+    raw.execute("UPDATE registry_key SET tag=zeroblob(32)", [])?;
+    assert!(
+        matches!(db.retry_config(&id), Err(Error::Invalid(reason)) if reason.contains("INBOX_MASTER_KEY"))
+    );
+    assert_eq!(db.outbox_receipt(&id)?.attempts, 1);
     Ok(())
 }
 

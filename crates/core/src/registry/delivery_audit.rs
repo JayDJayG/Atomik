@@ -85,6 +85,14 @@ pub(super) const WAKE_PROFILE: Advice = (
     "wake_profile_unavailable",
     "Ask the operator to check the wake profile and its remaining runs.",
 );
+pub(super) const WAKE_DISABLED: Advice = (
+    "wake_profile_disabled",
+    "Ask the operator about the disabled wake profile.",
+);
+pub(super) const WAKE_EXHAUSTED: Advice = (
+    "wake_budget_exhausted",
+    "The shared run budget is exhausted. An operator must approve a new profile version.",
+);
 pub(super) const UNKNOWN: Advice = (
     "unknown",
     "Check the sender's delivery record; the audit does not specify a cause.",
@@ -147,7 +155,16 @@ fn describe(action: Option<&str>, reason: Option<&str>, active: bool) -> (&'stat
             "rejected",
             known(&[SIGNATURE, CREDENTIAL, HEADERS, JSON, IDENTITY, PROJECTION]),
         ),
-        Some("event.inactive") => ("inactive", known(&[EXPIRED, CANCELLED, WAKE_PROFILE])),
+        Some("event.inactive") => (
+            "inactive",
+            known(&[
+                EXPIRED,
+                CANCELLED,
+                WAKE_PROFILE,
+                WAKE_DISABLED,
+                WAKE_EXHAUSTED,
+            ]),
+        ),
         Some("event.rate_limited") => (
             "rate_limited",
             (

@@ -270,12 +270,15 @@ impl Manifest {
         &self.verify.header
     }
 
-    pub(crate) fn verify(&self, signature: Option<&str>, body: &[u8]) -> Result<()> {
-        // A manifest cannot select arbitrary process credentials or a file/URL.
-        let secret = env::var(format!("INBOX_BLUEPRINT_SECRET_{}", self.verify.secret_ref))
+    fn signing_key(&self) -> Result<String> {
+        env::var(format!("INBOX_BLUEPRINT_SECRET_{}", self.verify.secret_ref))
             .ok()
             .filter(|s| (32..=512).contains(&s.len()) && !s.chars().any(char::is_control))
-            .ok_or(Error::CredentialUnavailable)?;
+            .ok_or(Error::CredentialUnavailable)
+    }
+
+    pub(crate) fn verify(&self, signature: Option<&str>, body: &[u8]) -> Result<()> {
+        let secret = self.signing_key()?;
         let valid = match (&self.verify.scheme, &self.verify.format) {
             (Scheme::HmacSha256, SignatureFormat::PrefixedHex) => {
                 crypto::verify(&secret, signature, body)
@@ -379,6 +382,22 @@ pub(crate) fn resolve(db: &Connection, blueprint: &Blueprint) -> Result<Option<M
 }
 
 impl Registry {
+    /// Run in the gateway's environment. Return policy references, never aliases or key material.
+    pub fn unconfigured_sources(&self) -> Result<Vec<String>> {
+        let db = self.connect()?;
+        let mut stmt = db.prepare("SELECT reference,manifest FROM blueprints WHERE reference NOT IN (SELECT reference FROM disabled_blueprints) ORDER BY reference")?;
+        let mut missing = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(1)?;
+            let manifest: Manifest = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
+            if manifest.signing_key().is_err() {
+                missing.push(row.get(0)?);
+            }
+        }
+        Ok(missing)
+    }
+
     pub fn install_blueprint(&self, bytes: &[u8]) -> Result<String> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::Invalid("manifest exceeds 16 KiB"));

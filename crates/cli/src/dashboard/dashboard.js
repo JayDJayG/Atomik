@@ -80,8 +80,20 @@ function tone(status) {
   return "";
 }
 
+function outboundInfo(status, data) {
+  if (status === "failed" && data.last_result === "signing_key_unavailable") {
+    if (data.attempts === 1 && data.http_status === null) {
+      return ["Outbound signing key unavailable", "Configuration blocked",
+        `No request was sent. Run inbox outbox show ${data.message_id} for the signing key variable and recovery action. If eligible, correct the key and run inbox outbox retry-config ${data.message_id} in the sender environment.`];
+    }
+    return ["Outbound signing key unavailable", "Reconcile prior attempts",
+      "The last attempt did not send. Earlier attempts may have reached the endpoint. Reconcile this message ID with the receiver; retry-config will not send it."];
+  }
+  return outboundStates[status];
+}
+
 function info(item) {
-  const known = item.kind === "message" ? outboundStates[item.status] : auditActions[item.status];
+  const known = item.kind === "message" ? outboundInfo(item.status, item) : auditActions[item.status];
   return known || ["Registry activity", item.status, `Recorded action: ${item.status}`];
 }
 
@@ -310,6 +322,7 @@ function connectionCard(item) {
     head.append(identity, listenerBadge(item.status));
     card.append(head, flow([item.source, "Atomik listener", deliveryName(item.delivery)]));
     const policy = el("div", "policy-facts");
+    if (item.blocked_reason) policy.append(policyFact("Intake blocked:", item.blocked_reason === "wake_profile_disabled" ? "Wake profile disabled" : "Wake profile run budget exhausted"));
     if (item.events?.length) policy.append(policyFact("Events:", item.events.join(", ")));
     policy.append(policyFact("Listener filters:", item.filter && Object.keys(item.filter).length ? filterText(item.filter) : "None"));
     card.append(policy);
@@ -603,7 +616,7 @@ function eventContent(data) {
 
 function messageContent(data) {
   const body = $("#detail-body");
-  const current = outboundStates[data.state] || ["Outbound message", data.state, "This is the current recorded state."];
+  const current = outboundInfo(data.state, data) || ["Outbound message", data.state, "This is the current recorded state."];
   const description = data.state === "sending" && data.lease_expired ?
     "The send lease expired; a sender may retry. The previous attempt's outcome may be unknown." : current[2];
   const entries = [

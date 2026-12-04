@@ -30,6 +30,10 @@ pub enum Error {
     NotFound,
     #[error("listener is no longer active")]
     Gone,
+    #[error("wake profile disabled")]
+    WakeDisabled,
+    #[error("wake profile run budget exhausted")]
+    WakeBudgetExhausted,
     #[error("signature verification failed")]
     Unauthorized,
     #[error("blueprint signing credential unavailable")]

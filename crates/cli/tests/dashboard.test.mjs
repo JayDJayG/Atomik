@@ -69,6 +69,22 @@ test("an invalid fragment cannot authorize an empty tab", () => {
   assert.equal(invalid.elements.get("#sync-label").textContent, "Session required");
 });
 
+test("outbox details distinguish a blocked first send from uncertain prior attempts", () => {
+  const { context, elements } = tab();
+  for (const [attempts, badge, guidance] of [
+    [1, "Configuration blocked", /inbox outbox retry-config msg_one/],
+    [2, "Reconcile prior attempts", /Reconcile this message ID with the receiver/],
+  ]) {
+    const data = { state: "failed", last_result: "signing_key_unavailable", http_status: null, attempts,
+      message_id: "msg_one", destination: "build@1", producer: "reporter", created_at: "2026-01-01T00:00:00Z" };
+    assert.equal(context.info({ ...data, status: data.state, kind: "message" })[1], badge);
+    context.messageContent(data);
+    const [label, description] = elements.get("#detail-body").children;
+    assert.equal(label.textContent, badge);
+    assert.match(description.textContent, guidance);
+  }
+});
+
 test("a valid launch link still works when tab storage is unavailable", async () => {
   const unavailable = { set() { throw new Error("storage denied"); } };
   const valid = tab({ hash: `#${token}`, storage: unavailable });

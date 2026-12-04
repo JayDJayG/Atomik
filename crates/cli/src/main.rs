@@ -28,7 +28,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the webhook gateway on loopback.
-    Start,
+    Start {
+        /// In the gateway service environment, check installed source signing keys and exit.
+        #[arg(long)]
+        check_sources: bool,
+    },
     /// Serve listener management tools over MCP stdio.
     Mcp,
     /// Record matches for later inspection. Read a manual listener's JSON from stdin.
@@ -207,7 +211,20 @@ async fn main() -> Result<()> {
     let registry = Registry::open(&db, key.clone())
         .with_context(|| format!("opening registry {}", db.display()))?;
     let result = match command {
-        Command::Start => {
+        Command::Start { check_sources } => {
+            if check_sources {
+                let missing = registry.unconfigured_sources()?;
+                if !missing.is_empty() {
+                    bail!(
+                        "missing or invalid signing keys for: {}",
+                        missing.join(", ")
+                    );
+                }
+                println!(
+                    "All enabled source blueprints have usable signing keys in this gateway environment."
+                );
+                return Ok(());
+            }
             return gateway::serve(registry, gateway_port()?).await;
         }
         Command::Mcp => {

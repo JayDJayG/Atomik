@@ -1,12 +1,10 @@
-use std::{env, net::IpAddr, path::PathBuf, time::Duration};
+use std::{net::IpAddr, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use atomik_core::{AttemptResult, Registry, SendAttempt};
 use clap::Subcommand;
-use hmac::{Hmac, Mac};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tokio::time::{sleep, timeout};
 use url::Host;
 
@@ -20,9 +18,20 @@ pub enum Command {
     Revoke { worker: String, destination: String },
     /// Permanently disable all sends to this destination version.
     Disable { destination: String },
-    /// Inspect a receipt, without payload or credentials.
+    /// Inspect a receipt and any signing-key recovery action, without payload or credentials.
     Show { message_id: String },
-    /// Dispatch committed messages. Only this process needs destination signing keys.
+    /// Attempt one message stopped before its first POST by a missing or invalid signing key.
+    ///
+    /// Use `inbox outbox show <MESSAGE_ID>` to identify the variable to fix. Correcting it does
+    /// not requeue anything. This command signs and sends the original message now;
+    /// it is not a way to repeat a delivery or change the publication.
+    RetryConfig {
+        message_id: String,
+        /// Also allow operator-configured literal loopback endpoints for local development.
+        #[arg(long)]
+        allow_loopback: bool,
+    },
+    /// Dispatch committed messages using signing keys from this sender's environment.
     Send {
         /// Attempt at most one due message, then exit (e.g. for a scheduler).
         #[arg(long)]
@@ -56,7 +65,17 @@ pub async fn run(db: Registry, cmd: Command) -> Result<Value> {
             db.disable_destination(&destination)?;
             Ok(json!({"disabled":destination}))
         }
-        Command::Show { message_id } => Ok(serde_json::to_value(db.outbox_receipt(&message_id)?)?),
+        Command::Show { message_id } => Ok(db.operator_outbox_receipt(&message_id)?),
+        Command::RetryConfig {
+            message_id,
+            allow_loopback,
+        } => {
+            let registry = db.clone();
+            let (attempt, signature) =
+                tokio::task::spawn_blocking(move || registry.retry_config(&message_id)).await??;
+            let id = dispatch(&db, attempt, Some(signature), allow_loopback).await?;
+            Ok(db.operator_outbox_receipt(&id)?)
+        }
         Command::Send {
             once,
             allow_loopback,
@@ -64,21 +83,10 @@ pub async fn run(db: Registry, cmd: Command) -> Result<Value> {
             let registry = db.clone();
             let next = tokio::task::spawn_blocking(move || registry.next_send()).await??;
             if let Some(attempt) = next {
-                let result = timeout(Duration::from_secs(8), deliver(&attempt, allow_loopback))
-                    .await
-                    .unwrap_or(AttemptResult::Transport);
-                let registry = db.clone();
-                let (id, current) =
-                    tokio::task::spawn_blocking(move || -> atomik_core::Result<_> {
-                        let current = registry.finish_send(&attempt, result)?;
-                        Ok((attempt.message_id, current))
-                    })
-                    .await??;
-                if !current {
-                    eprintln!("Outbox attempt {id} no longer owns its lease");
-                }
+                let signature = attempt.signature();
+                let id = dispatch(&db, attempt, signature, allow_loopback).await?;
                 if once {
-                    return Ok(serde_json::to_value(db.outbox_receipt(&id)?)?);
+                    return Ok(db.operator_outbox_receipt(&id)?);
                 }
             } else if once {
                 return Ok(json!({"idle":true}));
@@ -87,6 +95,35 @@ pub async fn run(db: Registry, cmd: Command) -> Result<Value> {
             }
         },
     }
+}
+
+async fn dispatch(
+    db: &Registry,
+    attempt: SendAttempt,
+    signature: Option<String>,
+    allow_loopback: bool,
+) -> Result<String> {
+    let result = match signature {
+        Some(signature) => timeout(
+            Duration::from_secs(8),
+            deliver(&attempt, signature, allow_loopback),
+        )
+        .await
+        .unwrap_or(AttemptResult::Transport),
+        None => AttemptResult::NotConfigured,
+    };
+    let registry = db.clone();
+    let (id, current) = tokio::task::spawn_blocking(move || -> atomik_core::Result<_> {
+        let current = registry.finish_send(&attempt, result)?;
+        Ok((attempt.message_id, current))
+    })
+    .await??;
+    if !current {
+        eprintln!("Outbox attempt {id} no longer owns its lease");
+    } else if matches!(result, AttemptResult::NotConfigured) {
+        eprintln!("Outbox signing key unavailable; inspect `inbox outbox show {id}`");
+    }
+    Ok(id)
 }
 
 // Only globally routable unicast destinations. DNS answers are checked and
@@ -156,28 +193,16 @@ async fn client(
     builder.build().map_err(|_| AttemptResult::Transport)
 }
 
-async fn deliver(a: &SendAttempt, allow_loopback: bool) -> AttemptResult {
-    let Some(key) = env::var(format!("INBOX_OUTBOX_SECRET_{}", a.secret_ref))
-        .ok()
-        .filter(|s| (32..=512).contains(&s.len()) && !s.chars().any(char::is_control))
-    else {
-        return AttemptResult::NotConfigured;
-    };
+async fn deliver(a: &SendAttempt, signature: String, allow_loopback: bool) -> AttemptResult {
     let client = match client(a, allow_loopback).await {
         Ok(c) => c,
         Err(result) => return result,
     };
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(&a.body);
     match client
         .post(a.url.clone())
         .header("Content-Type", "application/json")
         .header("Idempotency-Key", &a.message_id)
-        .header(
-            "X-Atomik-Signature-256",
-            format!("sha256={}", hex::encode(mac.finalize().into_bytes())),
-        )
+        .header("X-Atomik-Signature-256", signature)
         .body(a.body.clone())
         .send()
         .await
