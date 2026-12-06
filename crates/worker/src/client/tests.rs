@@ -7,11 +7,24 @@ fn token() -> String {
     format!("wrk_{}", "ab".repeat(32))
 }
 
+fn identity() -> rcgen::CertifiedKey<rcgen::KeyPair> {
+    rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap()
+}
+
 async fn with_broker(app: Router, check: impl AsyncFnOnce(WorkerClient)) {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = WorkerClient::new(socket.local_addr().unwrap(), &token()).unwrap();
+    let id = identity();
+    let pem = id.cert.pem().into_bytes();
+    let client = WorkerClient::new(socket.local_addr().unwrap(), &token(), &pem).unwrap();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        pem,
+        id.signing_key.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+    let server = axum_server::from_tcp_rustls(socket.into_std().unwrap(), tls).unwrap();
     tokio::select! {
-        result = axum::serve(socket, app).into_future() => panic!("fixture broker exited: {result:?}"),
+        result = server.serve(app.into_make_service()) => panic!("fixture broker exited: {result:?}"),
         () = check(client) => {}
     }
 }
@@ -26,13 +39,15 @@ fn claim_body(version: u16) -> Value {
 
 #[test]
 fn client_requires_a_loopback_port_and_a_complete_worker_credential() {
+    let ca = identity().cert.pem().into_bytes();
     for addr in ["127.0.0.1:8788", "[::1]:8788"] {
-        assert!(WorkerClient::new(addr.parse().unwrap(), &token()).is_ok());
+        assert!(WorkerClient::new(addr.parse().unwrap(), &token(), &ca).is_ok());
+        assert!(WorkerClient::new(addr.parse().unwrap(), &token(), b"").is_err());
     }
     for addr in ["192.0.2.1:8788", "0.0.0.0:8788", "[::]:8788", "127.0.0.1:0"] {
         assert!(
             matches!(
-                WorkerClient::new(addr.parse().unwrap(), &token()),
+                WorkerClient::new(addr.parse().unwrap(), &token(), &ca),
                 Err(ClientError::Invalid(_))
             ),
             "{addr}"
@@ -45,10 +60,25 @@ fn client_requires_a_loopback_port_and_a_complete_worker_credential() {
         format!("wrk_{}", "zz".repeat(32)),
     ] {
         assert!(matches!(
-            WorkerClient::new(addr, &bad),
+            WorkerClient::new(addr, &bad, &ca),
             Err(ClientError::Invalid(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn worker_requests_require_the_provisioned_broker_certificate() {
+    let app = Router::new().route("/v1/claims", post(|| async { StatusCode::NO_CONTENT }));
+    with_broker(app, async |trusted| {
+        let unrelated = identity().cert.pem();
+        let other = WorkerClient::new(trusted.addr, &token(), unrelated.as_bytes()).unwrap();
+        assert!(matches!(
+            other.wait_and_claim(1, 0).await,
+            Err(ClientError::Transport(_))
+        ));
+        assert!(trusted.wait_and_claim(1, 0).await.unwrap().is_none());
+    })
+    .await;
 }
 
 #[tokio::test]

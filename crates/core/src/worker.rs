@@ -12,6 +12,7 @@ pub(crate) fn digest(token: &str) -> [u8; 32] {
 pub struct WorkerQueue {
     pub(crate) registry: Registry,
     pub(crate) consumer: String,
+    credential: [u8; 32],
 }
 
 impl Registry {
@@ -37,15 +38,38 @@ impl Registry {
         Ok(token)
     }
 
+    pub fn rotate_consumer(&self, name: &str) -> Result<String> {
+        let token = format!("wrk_{}", generate_key()?);
+        self.replace_credential(name, &token, false)?;
+        Ok(token)
+    }
+
+    pub fn revoke_consumer(&self, name: &str) -> Result<()> {
+        self.replace_credential(name, &generate_key()?, true)
+    }
+
+    fn replace_credential(&self, name: &str, replacement: &str, revoked: bool) -> Result<()> {
+        if self.connect()?.execute(
+            "UPDATE consumers SET journal_identity=coalesce(journal_identity,token_digest),
+                 token_digest=?2,revoked=?3 WHERE name=?1",
+            params![name, digest(replacement).as_slice(), revoked],
+        )? == 0
+        {
+            return Err(Error::Invalid("unknown consumer"));
+        }
+        Ok(())
+    }
+
     pub fn authorize_worker(&self, token: &str) -> Result<WorkerQueue> {
         if token.len() != 68 || !token.starts_with("wrk_") {
             return Err(Error::WorkerUnauthorized);
         }
+        let credential = digest(token);
         let consumer = self
             .connect()?
             .query_row(
-                "SELECT name FROM consumers WHERE token_digest=?1",
-                [digest(token).as_slice()],
+                "SELECT name FROM consumers WHERE token_digest=?1 AND revoked=0",
+                [credential.as_slice()],
                 |r| r.get(0),
             )
             .optional()?
@@ -53,11 +77,21 @@ impl Registry {
         Ok(WorkerQueue {
             registry: self.clone(),
             consumer,
+            credential,
         })
     }
 }
 
 impl WorkerQueue {
+    pub(crate) fn require_current(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let active = tx.query_row("SELECT EXISTS(SELECT 1 FROM consumers WHERE name=?1 AND token_digest=?2 AND revoked=0)",
+            (&self.consumer,self.credential.as_slice()), |r| r.get::<_,bool>(0))?;
+        if !active {
+            return Err(Error::WorkerUnauthorized);
+        }
+        Ok(())
+    }
+
     pub fn try_claim(&self, lease_seconds: u32) -> Result<Option<Claim>> {
         if !(1..=MAX_LEASE_SECONDS).contains(&lease_seconds) {
             return Err(Error::Invalid("lease must be between 1 and 300 seconds"));
@@ -65,6 +99,7 @@ impl WorkerQueue {
 
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_current(&tx)?;
         let row: Option<(String, String)> = tx.query_row(
             "SELECT event_id,record FROM jobs WHERE consumer=?1 AND
                 (status='pending' OR (status='leased' AND lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)))
@@ -100,6 +135,7 @@ impl WorkerQueue {
     pub fn acknowledge(&self, event_id: &str, claim_token: &str) -> Result<()> {
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_current(&tx)?;
         self.acknowledge_tx(&tx, event_id, claim_token)?;
         tx.commit()?;
         Ok(())

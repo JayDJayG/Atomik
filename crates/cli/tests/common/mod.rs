@@ -35,6 +35,34 @@ pub async fn start_local(cmd: &mut Command, ready_prefix: &str) -> Result<(Child
     Ok((child, addr))
 }
 
+pub async fn start_broker(dir: &Path, key: &str) -> Result<(Child, SocketAddrV4)> {
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+    let cert = dir.join("broker.pem");
+    let private = dir.join("broker-key.pem");
+    std::fs::write(&cert, identity.cert.pem())?;
+    std::fs::write(&private, identity.signing_key.serialize_pem())?;
+    start_local(
+        inbox(dir, key)
+            .args(["worker", "serve", "--port", "0"])
+            .env("ATOMIK_BROKER_CERT", cert)
+            .env("ATOMIK_BROKER_KEY", private),
+        "Atomik worker service listening on https://",
+    )
+    .await
+}
+
+pub fn worker_client(
+    dir: &Path,
+    addr: SocketAddrV4,
+    token: &str,
+) -> Result<atomik_worker::WorkerClient> {
+    Ok(atomik_worker::WorkerClient::new(
+        addr.into(),
+        token,
+        &std::fs::read(dir.join("broker.pem"))?,
+    )?)
+}
+
 pub async fn tool(peer: &Peer<RoleClient>, name: &'static str, args: JsonObject) -> Result<Value> {
     let reply = peer
         .call_tool(CallToolRequestParams::new(name).with_arguments(args))

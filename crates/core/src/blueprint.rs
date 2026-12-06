@@ -75,7 +75,7 @@ impl Blueprint {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
-    /// GitHub event names, or a subset of an installed blueprint's allowed events. Leave empty for webhook.
+    /// GitHub body contracts (issues, check_suite, push), or a subset of an installed blueprint's allowed events. Leave empty for webhook.
     #[serde(default)]
     pub events: Vec<String>,
 }
@@ -183,7 +183,10 @@ impl ListenRequest {
         let valid_events = match &self.blueprint {
             Blueprint::Webhook => events.is_empty(),
             Blueprint::Github => {
-                (1..=16).contains(&events.len()) && events.iter().all(|e| valid_name(e))
+                (1..=16).contains(&events.len())
+                    && events
+                        .iter()
+                        .all(|e| matches!(e.as_str(), "issues" | "check_suite" | "push"))
             }
             Blueprint::Installed(_) => {
                 installed.ok_or(Error::Corrupt)?.validate_listener(self)?;
@@ -192,7 +195,7 @@ impl ListenRequest {
         };
         if !valid_events {
             return Err(Error::Invalid(
-                "github requires 1 to 16 event names; webhook takes no events",
+                "github supports issues, check_suite and push; webhook takes no events",
             ));
         }
         if let Some(filter) = &self.filter
@@ -257,7 +260,8 @@ impl ListenRequest {
             return false; // Installed policies match only via their typed projections.
         }
         if self.blueprint == Blueprint::Github
-            && !self.params.events.iter().any(|e| Some(e.as_str()) == event)
+            && (github_body_kind(payload) != event
+                || !self.params.events.iter().any(|e| Some(e.as_str()) == event))
         {
             return false;
         }
@@ -283,6 +287,62 @@ impl ListenRequest {
                 }
                 Blueprint::Installed(_) => false,
             })
+    }
+}
+
+// GitHub signs the body, not X-GitHub-Event. A header can confirm one
+// supported body contract, never select another interpretation of the body.
+fn github_body_kind(p: &Value) -> Option<&'static str> {
+    if [
+        "comment",
+        "pull_request",
+        "review",
+        "check_run",
+        "sub_issue",
+        "parent_issue",
+        "blocking_issue",
+        "blocked_issue",
+    ]
+    .iter()
+    .any(|key| p.get(key).is_some())
+    {
+        return None;
+    }
+    let action = p["action"].as_str();
+    let push = ["ref", "before", "after"].iter().all(|&k| p[k].is_string());
+    match (p["issue"].is_object(), p["check_suite"].is_object(), push) {
+        (true, false, false)
+            if matches!(
+                action,
+                Some(
+                    "assigned"
+                        | "closed"
+                        | "deleted"
+                        | "demilestoned"
+                        | "edited"
+                        | "labeled"
+                        | "locked"
+                        | "milestoned"
+                        | "opened"
+                        | "pinned"
+                        | "reopened"
+                        | "transferred"
+                        | "unassigned"
+                        | "unlabeled"
+                        | "unlocked"
+                        | "unpinned"
+                )
+            ) && p["issue"]["number"].as_u64().is_some_and(|n| n > 0) =>
+        {
+            Some("issues")
+        }
+        (false, true, false)
+            if matches!(action, Some("completed" | "requested" | "rerequested")) =>
+        {
+            Some("check_suite")
+        }
+        (false, false, true) => Some("push"),
+        _ => None,
     }
 }
 
@@ -318,6 +378,35 @@ mod tests {
     }
 
     #[test]
+    fn github_classification_uses_one_signed_body_contract() {
+        let r = request(
+            json!({"blueprint":"github","params":{"events":["issues","check_suite","push"]}}),
+        );
+        let issue = json!({"issue":{"number":4},"action":"opened"});
+        assert!(r.matches(Some("issues"), &issue));
+        assert!(!r.matches(Some("check_suite"), &issue));
+        assert!(!r.matches(Some("push"), &issue));
+        assert!(!r.matches(
+            Some("issues"),
+            &json!({"issue":{"number":4},"action":"sub_issue_added"})
+        ));
+        for field in ["comment", "check_suite", "sub_issue"] {
+            let mut other = issue.clone();
+            other[field] = json!({});
+            assert!(!r.matches(Some("issues"), &other));
+        }
+        assert!(r.matches(
+            Some("push"),
+            &json!({"ref":"refs/heads/main","before":"a","after":"b"})
+        ));
+        assert!(
+            request(json!({"blueprint":"github","params":{"events":["unclassified"]}}))
+                .validate_source(None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn webhook_filters_distinguish_missing_null_and_different_scalar_types() {
         let r = request(json!({"blueprint":"webhook","filter":{"$.build.code":0,"$.error":null}}));
         r.validate_source(None).unwrap();
@@ -338,7 +427,7 @@ mod tests {
             json!({"blueprint":"github","params":{"events":["check_suite","push"]},
             "filter":{"branch":"main","conclusion":"success"}}),
         );
-        let payload = json!({"check_suite":{"head_branch":"main","conclusion":"success"}});
+        let payload = json!({"action":"completed","check_suite":{"head_branch":"main","conclusion":"success"}});
         r.validate_source(None).unwrap();
         assert!(r.matches(Some("check_suite"), &payload));
         assert!(!r.matches(Some("push"), &payload));

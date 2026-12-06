@@ -98,7 +98,7 @@ function time(value) {
 }
 
 function count(value) {
-  return new Intl.NumberFormat().format(value);
+  return new Intl.NumberFormat().format(JSON.isRawJSON?.(value) ? value.rawJSON : value);
 }
 
 function plural(value, singular, pluralForm = `${singular}s`) {
@@ -166,7 +166,14 @@ async function api(path, query = {}) {
   });
   if (response.status === 401) throw new Error("This session is no longer authorized. Open the latest link printed by `inbox dashboard`.");
   if (!response.ok) throw new Error(`Could not read the registry (HTTP ${response.status}). Check the dashboard process and try again.`);
-  return response.json();
+  return JSON.parse(await response.text(), (_key, value, context) => {
+    if (!Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+    // Keep the original JSON number, not a rounded Number or a quoted identifier.
+    if (!context?.source || typeof JSON.rawJSON !== "function") {
+      throw new Error("This browser cannot display a registry integer exactly. Open the dashboard in an up-to-date browser.");
+    }
+    return JSON.rawJSON(context.source);
+  });
 }
 
 function renderMetrics(data) {
@@ -703,7 +710,9 @@ function bindControls() {
   });
 }
 
-initializeSession();
-bindControls();
-refresh();
-setInterval(() => { if (state.token && !document.hidden) refresh(); }, 15_000);
+document.addEventListener("DOMContentLoaded", () => {
+  initializeSession();
+  bindControls();
+  refresh();
+  setInterval(() => { if (state.token && !document.hidden) refresh(); }, 15_000);
+});

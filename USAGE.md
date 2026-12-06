@@ -21,7 +21,7 @@ Start-Process inbox -ArgumentList start   # separate gateway window; Ctrl+C ther
 
 On subsequent starts, set the same database path and master key. The key is 64 hex digits; do not put it in a prompt, hook configuration, or application worker. Keep the database, SQLite sidecar files, and backups in a private directory: event payloads are **not encrypted or automatically purged**. Only the webhook gateway (`127.0.0.1:8787` by default, configurable via `PORT`) should be reachable through a tunnel or reverse proxy. For real GitHub deliveries, set `PUBLIC_BASE_URL` to that HTTPS origin **before creating the listener**.
 
-Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events.
+Before upgrading, stop processes using the registry and back it up. The first open migrates the schema transactionally; it does not reassign existing listeners or events. **Upgrading from schema v5 or earlier:** stop all plaintext workers and wake hosts before taking down the old broker. Upgrade them together, [provision broker TLS](#delivering-events-to-an-application-worker), and rotate previously used worker and host tokens. Review existing GitHub subscriptions and queued records: the new classifier applies to new intake, not historical evidence.
 
 ## Observe events in the dashboard
 
@@ -31,9 +31,9 @@ With the same `INBOX_DB_PATH` and `INBOX_MASTER_KEY` configured, run:
 inbox dashboard
 ```
 
-Open the printed link in a browser. The dashboard binds only to `127.0.0.1`, chooses an available port by default, and opens an existing, current registry **read-only**. If the registry has not been initialized or needs migration, open it first with another operator command. To choose a local port, use `inbox dashboard --port 8789`. The dashboard does not start the gateway, broker, sender, or agent host.
+Open the printed link in a browser. The dashboard binds only to loopback (`127.0.0.1` and `::1` on the same port), chooses a port by default, and opens an existing, current registry **read-only**. It will not issue a link unless it can bind both addresses. If the registry has not been initialized or needs migration, open it first with another operator command. To choose a local port, use `inbox dashboard --port 8789`. The dashboard does not start the gateway, broker, sender, or agent host.
 
-The launch link contains a temporary bearer credential after `#`: **do not share it**. Each dashboard start creates a new credential. The browser removes it from the address bar and keeps it in that tab's session storage for reloads. Reopen the latest link after restarting the dashboard. Do not tunnel or reverse-proxy the dashboard; protect the registry files and the operator's terminal and browser session from other users on the machine. The master key, signing secrets, raw payloads, and outbound message bodies are never sent to the dashboard.
+The launch link contains a temporary bearer credential after `#`: **do not share it**. Each dashboard start creates a new credential and a new `atomik-….localhost` hostname, even with a fixed port. Open the printed link as-is in a current browser; the bare IP and previous hostnames are rejected. The browser removes the credential from the address bar and keeps it in that tab's session storage for reloads. Reopen the latest link after restarting the dashboard. Do not tunnel or reverse-proxy the dashboard; protect the registry files and the operator's terminal and browser session from other users on the machine. The master key, signing secrets, raw payloads, and outbound message bodies are never sent to the dashboard.
 
 Use **Overview** for current counts and recorded issues; **Activity** to filter and page through listener audit entries and outbound messages; and **Connections** to inspect listener routes and filters, source verification and projection rules, destinations, and worker publish grants. Select an event to see its linked audit entries and any reply recorded with it. Event summaries are untrusted data.
 
@@ -70,9 +70,11 @@ Arguments to the `listen` tool:
 }
 ```
 
-Atomik verifies `X-Hub-Signature-256` over the exact request bytes and uses `X-GitHub-Delivery` to deduplicate. A match commits the event, held job, and listener count to SQLite **before** returning `202`. An authenticated retry of the same accepted delivery returns `200`, even after the one-shot listener is consumed; a new signed delivery then gets `410`. `get_listener` returns the last ten matches, including a bounded GitHub summary. Full payloads over 4 KiB are omitted from tool output. All event content is untrusted data.
+GitHub signs the exact body bytes, **not** `X-GitHub-Delivery` or `X-GitHub-Event`. The built-in accepts `issues`, `check_suite`, and `push`: the event header must agree with a single supported shape in the signed body. This verifies the data used to classify the event, not GitHub's event label. Unsupported or ambiguous deliveries cannot trigger work. Use an installed blueprint with a signed discriminator when a stronger identity is required. `get_listener` returns the last ten matches, including a bounded GitHub summary. Full payloads over 4 KiB are omitted from tool output. All event content is untrusted data.
 
-For a generic sender, set `blueprint` to `webhook`, omit `params.events`, and optionally filter by scalar equality, e.g. `{"$.data.status":"paid"}`. POST JSON with `X-Signature-256: sha256=<hex HMAC-SHA256>` using the returned listener secret as the UTF-8 key. Send `X-Idempotency-Key` if the sender retries. Ingress caps each body at 256 KiB and each listener at 30 requests per minute.
+For a generic sender, set `blueprint` to `webhook`, omit `params.events`, and optionally filter by scalar equality, e.g. `{"$.data.status":"paid"}`. POST JSON with `X-Signature-256: sha256=<hex HMAC-SHA256>` using the returned listener secret as the UTF-8 key. Ingress caps each body at 256 KiB and each listener at 30 requests per minute.
+
+Both built-ins deduplicate **per listener, by the fingerprint of the verified body**. Byte-identical deliveries intentionally count once even if their unsigned delivery headers differ or an optional header is absent. A match commits the event and job before `202`; a verified retry returns `200` with the original event ID even after expiry; a different signed body on a closed listener gets `410`. For events accepted before schema v6, Atomik compares the normalized JSON it retained. `X-Idempotency-Key` and `X-GitHub-Delivery` are receipt hints, not authorization or uniqueness guarantees. To distinguish legitimate identical notifications, include a unique ID **in the signed body**; for retries across reserialization use an installed blueprint with that `delivery_id`.
 
 ## Install a blueprint for a trusted service
 
@@ -113,7 +115,7 @@ cargo test --locked -p atomik-inbox --test blueprint_loopback
 
 Use this when a matching event should start a **fresh, tool-free** run after the chat closes. The gateway never runs Copilot. A private agent host owns the run history; the reference host is `inbox agent serve`. Existing manual listeners and ordinary application queues do not change.
 
-1. As the operator, [install the trusted source blueprint](#install-a-blueprint-for-a-trusted-service) and start the private broker (`inbox worker serve`). Install a [wake profile](examples/wakes/build-summary.json) for the approved task:
+1. As the operator, [install the trusted source blueprint](#install-a-blueprint-for-a-trusted-service) and [configure and start the private TLS broker](#delivering-events-to-an-application-worker). Install a [wake profile](examples/wakes/build-summary.json) for the approved task:
 
    ```powershell
    $credential = inbox wake install .\examples\wakes\build-summary.json | ConvertFrom-Json
@@ -133,6 +135,7 @@ Use this when a matching event should start a **fresh, tool-free** run after the
 3. On the broker's machine, run the host under a dedicated OS identity with a private state directory, **not** the operator's shell, master key, source keys, or registry filesystem access. Supply `ATOMIK_WAKE_TOKEN` and `ATOMIK_COPILOT_TOKEN` (a dedicated credential authorized for Copilot CLI) through its secret store. Use a trusted standalone Copilot CLI supporting `--available-tools` and `--excluded-tools` together (see `copilot help permissions`).
 
    ```powershell
+   $env:ATOMIK_BROKER_CA = 'C:\AtomikAgent\trust\broker.pem'  # provisioned public trust anchor
    $journal = Join-Path $env:LOCALAPPDATA 'AtomikAgent\runs.db'
    New-Item -ItemType Directory -Force (Split-Path -Parent $journal) | Out-Null
    inbox agent serve --journal $journal --copilot (Get-Command copilot.exe -CommandType Application).Source
@@ -140,7 +143,7 @@ Use this when a matching event should start a **fresh, tool-free** run after the
 
    Supervise that command with your service manager and reuse the **same journal** on restart. The runner starts one fresh process at a time in an empty temporary home with session sync off; it does not load the operator's Copilot configuration. It includes and excludes the same tool set so no tools are available. It passes only the fixed instruction and projected JSON as a prompt (visible to local process monitors), not source headers or worker credentials. Each run has a two-minute timeout, an 8 KiB output limit and the CLI's minimum session credit limit of 30 (a soft cap, not a charge per event). `--once` attempts one cycle without waiting for new work.
 
-Inspect the result on the host: `inbox agent show --journal $journal <event_id>`. Output is **untrusted** and is not published. `acknowledged` in the operator registry means *durably handed off*, not *run succeeded*. Protect both databases and backups: neither events nor summaries are automatically purged.
+Inspect the result on the host: `inbox agent show --journal $journal <event_id>`. Output is **untrusted** and is not published. `acknowledged` in the operator registry means *durably handed off*, not *run succeeded*. The host checks its stable journal identity over authenticated TLS (`POST /v1/wakes/identity`) before opening the journal. `inbox worker rotate wake:build-summary@1` replaces the bearer without replacing the journal, pending work, or run budget. `inbox worker revoke wake:build-summary@1` cuts off that host credential; disabling the profile separately withdraws the task itself. Protect both databases and backups: neither events nor summaries are automatically purged.
 
 Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute path and run `cargo test --locked -p atomik-inbox --bin inbox real_cli_exposes_no_tools -- --ignored`. This checks the tools the CLI actually sends to a loopback model double, without using a GitHub account or model credits.
 
@@ -150,9 +153,19 @@ Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute
 
 ## Delivering events to an application worker
 
-With the registry configured above, run these as the **operator**, not the consuming application:
+The broker serves **HTTPS only**, even on loopback. Provision a PEM server certificate with an IP subject alternative name matching the broker address (`127.0.0.1` by default), and its matching private key. Use a dedicated trust anchor for this broker, not a general system CA bundle. For a local installation with OpenSSL 3, the following creates a dedicated self-signed certificate. Run it **once**, in a fresh directory readable only by the broker operator; do not overwrite a working key. Renew and distribute the new public anchor to clients before changing the serving certificate.
 
 ```powershell
+openssl req -x509 -newkey rsa:3072 -noenc -days 90 -subj '/CN=Atomik broker' `
+  -addext 'subjectAltName=IP:127.0.0.1' -addext 'basicConstraints=critical,CA:FALSE' `
+  -addext 'extendedKeyUsage=serverAuth' -keyout broker-key.pem -out broker.pem
+```
+
+With the registry configured above, run these as the **operator**, not the consuming application. The certificate/key paths below are for the broker process only:
+
+```powershell
+$env:ATOMIK_BROKER_CERT = (Resolve-Path .\broker.pem).Path
+$env:ATOMIK_BROKER_KEY = (Resolve-Path .\broker-key.pem).Path
 Start-Process inbox -ArgumentList 'worker','serve','--port','8788'
 $credential = inbox worker add issue-recorder | ConvertFrom-Json
 # Provision $credential.token to the application's secret store; it is only issued once.
@@ -162,14 +175,17 @@ $credential = inbox worker add issue-recorder | ConvertFrom-Json
 
 Register the returned listener URL and **listener signing secret** in the sender (for GitHub: repository **Settings → Webhooks**, `application/json`, **Issues**). The response's `delivery` is `{"mode":"worker","consumer":"issue-recorder"}`; `wake: "manual"` means **no agent wake**. Only new matches on this listener enter this consumer's queue. Expiry or cancellation stops new matches, not delivery of already recorded ones.
 
-Give the app only its **worker token** and the private address (`127.0.0.1:8788` by default), **not** the master key, registry files, or listener signing secret. Do not tunnel the worker port. The bearer token selects the queue on the server; neither the webhook nor a claim request can choose a different consumer.
+Give the app its **worker token**, private address, and an integrity-protected copy of the broker's **public** trust anchor (`broker.pem` in the example). Never give it the broker private key, master key, registry files, or listener signing secret. Do not fetch the trust anchor from the listening port or tunnel the worker port. The client verifies the certificate and IP address before sending its bearer; the bearer selects the queue on the server.
+
+To contain a lost credential, run `inbox worker revoke issue-recorder`. `inbox worker rotate issue-recorder` replaces the credential (also re-enabling a revoked consumer) and prints the new token once. The old token stops authorizing requests, including pending long polls. The queue, accepted work, outstanding leases, and publish grants remain tied to the same consumer. Revocation cannot recall data already returned or a request committed before revocation; revoke destination grants separately to cancel pending sends.
 
 **Rust:** depend on `atomik-worker` from `crates/worker` (e.g. `cargo add --path ..\Atomik\crates\worker` in a sibling project). In your Tokio worker loop:
 
 ```rust
 use atomik_worker::WorkerClient;
 
-let worker = WorkerClient::new("127.0.0.1:8788".parse()?, &worker_token)?;
+let ca = std::fs::read(std::env::var("ATOMIK_BROKER_CA")?)?;
+let worker = WorkerClient::new("127.0.0.1:8788".parse()?, &worker_token, &ca)?;
 loop {
     let Some(claim) = worker.wait_and_claim(60, 30_000).await? else { continue };
     // Application code: commit a job or a skip reason, uniquely keyed by event_id.
@@ -181,7 +197,7 @@ loop {
 
 **Delivery is at least once.** GitHub's `202` means *recorded by Atomik*, not *processed by the application*. If the worker exits after its commit but before ACK, the lease expires and the same `record.event_id` is returned with a new claim token. Deduplicate in the same application transaction that creates work; use the **event ID**, not the claim token or issue number. An expired or replaced claim cannot ACK. Retry transient service failures with backoff; on `ClientError::LeaseLost`, leave the durable outcome in place and claim again.
 
-**Wire contract** (also usable without Rust): both endpoints accept JSON and require `Authorization: Bearer <worker-token>` on the private service.
+**Wire contract** (also usable without Rust): use `https://127.0.0.1:8788` with the operator-provisioned trust anchor and normal certificate/IP verification. Do not use insecure TLS flags, redirects or a plaintext fallback. Both endpoints accept JSON and require `Authorization: Bearer <worker-token>`.
 
 | Request | Response |
 |---|---|

@@ -220,12 +220,16 @@ impl WorkerQueue {
     }
 
     pub fn outbox_receipt(&self, id: &str) -> Result<PublishReceipt> {
-        receipt(&self.registry.connect()?, id, Some(&self.consumer))
+        let mut db = self.registry.connect()?;
+        let tx = db.transaction()?;
+        self.require_current(&tx)?;
+        receipt(&tx, id, Some(&self.consumer))
     }
 
     fn enqueue(&self, m: &PublishRequest, claim: Option<&AckRequest>) -> Result<PublishReceipt> {
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_current(&tx)?;
         let raw: String = tx
             .query_row(
                 "SELECT d.policy FROM publish_grants g JOIN outbox_destinations d

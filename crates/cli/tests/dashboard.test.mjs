@@ -10,7 +10,7 @@ const sessionKey = "atomik.dashboard.session";
 
 function overviewResponse(url) {
   const metrics = { active_listeners: 0, listeners: 0, events: 0, waiting_jobs: 0, held_jobs: 0, outbound_failed: 0 };
-  return { ok: true, json: () => url === "/api/overview" ? metrics : { items: [] } };
+  return new Response(JSON.stringify(url === "/api/overview" ? metrics : { items: [] }));
 }
 
 // Run the shipped script in a fresh tab. Only the DOM methods used at startup
@@ -19,6 +19,7 @@ function tab({ hash = "", storage = new Map(), respond = overviewResponse } = {}
   const requests = [];
   const replacements = [];
   const elements = new Map();
+  const listeners = new Map();
   const element = () => ({
     addEventListener() {}, classList: { toggle() {} },
     append(...children) { (this.children ??= []).push(...children); },
@@ -28,6 +29,7 @@ function tab({ hash = "", storage = new Map(), respond = overviewResponse } = {}
   const context = {
     URLSearchParams,
     document: {
+      addEventListener: (type, listener) => listeners.set(type, listener),
       querySelector(selector) {
         if (!elements.has(selector)) elements.set(selector, element());
         return elements.get(selector);
@@ -41,6 +43,7 @@ function tab({ hash = "", storage = new Map(), respond = overviewResponse } = {}
     setInterval() {},
   };
   script.runInNewContext(context);
+  listeners.get("DOMContentLoaded")();
   return { context, elements, requests, replacements };
 }
 
@@ -88,7 +91,7 @@ test("late detail responses cannot replace a newer selection or reopen a closed 
   });
   const rendered = [];
   const show = (data) => rendered.push(data.id);
-  const finish = (url, id) => pending.get(url)({ ok: true, json: () => ({ id }) });
+  const finish = (url, id) => pending.get(url)(new Response(JSON.stringify({ id })));
   const first = context.loadDetail("events", "evt_first", show);
   const second = context.loadDetail("messages", "msg_second", show);
   finish("/api/messages/msg_second", "second");

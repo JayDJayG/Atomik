@@ -88,11 +88,26 @@ impl WorkerQueue {
         self.consumer.starts_with(PREFIX)
     }
 
+    pub fn wake_identity(&self) -> Result<[u8; 32]> {
+        if !self.is_wake_host() {
+            return Err(Error::WorkerUnauthorized);
+        }
+        let mut db = self.registry.connect()?;
+        let tx = db.transaction()?;
+        self.require_current(&tx)?;
+        Ok(tx.query_row(
+            "SELECT coalesce(journal_identity,token_digest) FROM consumers WHERE name=?1",
+            [&self.consumer],
+            |r| r.get(0),
+        )?)
+    }
+
     /// One dispatch decision for an acknowledged event, independent of how many
     /// hosts claimed it. Natural listener expiry does not invalidate accepted work.
     pub fn begin_wake(&self, event_id: &str) -> Result<WakePermit> {
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_current(&tx)?;
         let (listener, profile, instruction, acked, valid, issued): (String,String,String,bool,bool,bool) = tx.query_row(
             "SELECT l.id,p.reference,p.instruction,j.status='acknowledged',
                     p.disabled=0 AND p.blueprint NOT IN (SELECT reference FROM disabled_blueprints)

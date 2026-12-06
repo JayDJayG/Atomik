@@ -3,9 +3,14 @@ use std::{net::SocketAddr, time::Duration};
 use bytes::Bytes;
 use http::{HeaderValue, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
+};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
 };
 use serde::Serialize;
 use tokio::time::timeout;
@@ -37,16 +42,16 @@ pub enum ClientError {
     Json(#[from] serde_json::Error),
 }
 
-/// Needs only the loopback worker port and the operator-issued consumer token.
+/// The operator provisions the broker's public trust anchor separately from the token.
 #[derive(Clone)]
 pub struct WorkerClient {
     addr: SocketAddr,
     authorization: HeaderValue,
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
 impl WorkerClient {
-    pub fn new(addr: SocketAddr, token: &str) -> Result<Self, ClientError> {
+    pub fn new(addr: SocketAddr, token: &str, broker_ca_pem: &[u8]) -> Result<Self, ClientError> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(ClientError::Invalid(
                 "worker address must be a loopback socket",
@@ -63,10 +68,31 @@ impl WorkerClient {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| ClientError::Invalid("invalid token"))?;
         authorization.set_sensitive(true);
+        let invalid_ca = || ClientError::Invalid("invalid or empty broker trust anchor PEM");
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(broker_ca_pem) {
+            roots
+                .add(cert.map_err(|_| invalid_ca())?)
+                .map_err(|_| invalid_ca())?;
+        }
+        if roots.is_empty() {
+            return Err(invalid_ca());
+        }
+        let tls =
+            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .map_err(|_| ClientError::Invalid("no supported TLS version"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let https = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_only()
+            .enable_http1()
+            .build();
         Ok(Self {
             addr,
             authorization,
-            http: Client::builder(TokioExecutor::new()).build_http(),
+            http: Client::builder(TokioExecutor::new()).build(https),
         })
     }
 
@@ -76,7 +102,7 @@ impl WorkerClient {
         body: &impl Serialize,
         wait_ms: u32,
     ) -> Result<(StatusCode, Bytes), ClientError> {
-        let request = Request::post(format!("http://{}{path}", self.addr))
+        let request = Request::post(format!("https://{}{path}", self.addr))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(serde_json::to_vec(body)?)))
@@ -137,6 +163,15 @@ impl WorkerClient {
     ) -> Result<Option<Claim>, ClientError> {
         self.claim_at("/v1/wakes/claims", lease_seconds, wait_ms)
             .await
+    }
+
+    /// Opaque journal binding for this wake host; stable across bearer rotation.
+    pub async fn wake_identity(&self) -> Result<[u8; 32], ClientError> {
+        let (status, body) = self.post("/v1/wakes/identity", &(), 0).await?;
+        if status != StatusCode::OK {
+            return Err(ClientError::Status(status));
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
     /// Request a single tool-free launch. Never retry a run on AlreadyIssued.
@@ -253,7 +288,7 @@ impl WorkerClient {
         }) {
             return Err(ClientError::Invalid("invalid outbox message ID"));
         }
-        let request = Request::get(format!("http://{}/v1/outbox/messages/{id}", self.addr))
+        let request = Request::get(format!("https://{}/v1/outbox/messages/{id}", self.addr))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .body(Full::new(Bytes::new()))
             .map_err(|_| ClientError::Invalid("invalid receipt request"))?;

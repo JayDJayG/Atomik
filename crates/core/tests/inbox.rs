@@ -75,7 +75,21 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
         github_delivery: Some("gh-2"),
         ..headers("check_suite")
     };
-    assert!(matches!(db.deliver(id, new, body), Err(Error::Gone)));
+    assert!(
+        matches!(db.deliver(id, new, body), Ok(Delivery::Duplicate {event_id: retry}) if retry == event_id)
+    );
+    let different = br#"{"check_suite":{"id":2}}"#;
+    assert!(matches!(
+        db.deliver(
+            id,
+            DeliveryHeaders {
+                github_signature: Some(&sign(secret, different)),
+                ..headers("check_suite")
+            },
+            different
+        ),
+        Err(Error::Gone)
+    ));
     let result = db.get(id).unwrap();
     assert_eq!(result["status"], "expired");
     assert_eq!(result["event_count"], 1);
@@ -97,6 +111,41 @@ fn github_verifies_exact_bytes_and_deduplicates_after_restart_and_expiry() {
 }
 
 #[test]
+fn builtins_key_on_verified_bytes_not_delivery_hints() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir.path().join("inbox.db"), &generate_key().unwrap());
+    let listener = db
+        .listen(
+            request(json!({"blueprint":"webhook","on_event":"Record","max_events":2})),
+            "http://localhost",
+        )
+        .unwrap();
+    let post = |hint, body: &[u8]| {
+        db.deliver(
+            &listener.listener_id,
+            DeliveryHeaders {
+                signature: Some(&sign(listener.secret.as_deref().unwrap(), body)),
+                idempotency_key: hint,
+                ..Default::default()
+            },
+            body,
+        )
+    };
+    let Delivery::Accepted { event_id } = post(Some("receipt-1"), b"1").unwrap() else {
+        panic!("missing first event")
+    };
+    for hint in [None, Some("receipt-2")] {
+        assert!(
+            matches!(post(hint,b"1").unwrap(), Delivery::Duplicate {event_id:id} if id == event_id)
+        );
+    }
+    assert!(matches!(
+        post(Some("receipt-1"), b"2").unwrap(),
+        Delivery::Accepted { .. }
+    ));
+}
+
+#[test]
 fn competing_matches_cannot_consume_the_same_last_slot() {
     let dir = tempdir().unwrap();
     let db = open(&dir.path().join("inbox.db"), &generate_key().unwrap());
@@ -114,7 +163,8 @@ fn competing_matches_cannot_consume_the_same_last_slot() {
                 let barrier = barrier.clone();
                 let db = &db;
                 let id = &listener.listener_id;
-                let sig = sign(listener.secret.as_deref().unwrap(), b"{}");
+                let body = serde_json::to_vec(&json!({"id":delivery_key})).unwrap();
+                let sig = sign(listener.secret.as_deref().unwrap(), &body);
                 s.spawn(move || {
                     barrier.wait();
                     match db.deliver(
@@ -124,7 +174,7 @@ fn competing_matches_cannot_consume_the_same_last_slot() {
                             idempotency_key: Some(delivery_key),
                             ..Default::default()
                         },
-                        b"{}",
+                        &body,
                     ) {
                         Ok(Delivery::Accepted { .. }) => 1,
                         Err(Error::Gone) => 0,
@@ -381,7 +431,7 @@ fn cancelling_a_listener_preserves_accepted_work_but_not_an_expired_lease() {
     };
     db.cancel(&listener.listener_id).unwrap();
     assert!(matches!(post("first"), Ok(Delivery::Duplicate { event_id: id }) if id == event_id));
-    assert!(matches!(post("second"), Err(Error::Gone)));
+    assert!(matches!(post("second"), Ok(Delivery::Duplicate { event_id: id }) if id == event_id));
 
     let first = worker.try_claim(60).unwrap().unwrap();
     assert_eq!(first.record.event_id, event_id);

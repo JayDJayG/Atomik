@@ -1,13 +1,18 @@
 #[allow(dead_code)]
 mod common;
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use atomik_core::{Delivery, DeliveryHeaders, MasterKey, Registry};
 use common::inbox;
 use hmac::{Hmac, Mac};
-use reqwest::{Client, StatusCode, header};
+use reqwest::{Client, StatusCode, Url, header};
 use serde_json::json;
 use sha2::Sha256;
 use tokio::{
@@ -16,9 +21,9 @@ use tokio::{
     time::timeout,
 };
 
-async fn start_dashboard(dir: &Path, key: &str) -> Result<(Child, String, String)> {
+async fn start_dashboard(dir: &Path, key: &str, port: u16) -> Result<(Child, String, String)> {
     let mut child = inbox(dir, key)
-        .args(["dashboard", "--port", "0"])
+        .args(["dashboard", "--port", &port.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -31,9 +36,23 @@ async fn start_dashboard(dir: &Path, key: &str) -> Result<(Child, String, String
         .strip_prefix("Atomik dashboard listening on ")
         .context("missing dashboard launch link")?;
     let (origin, token) = link.split_once("/#").context("missing session token")?;
-    ensure!(origin.starts_with("http://127.0.0.1:"), "not loopback");
+    let url = Url::parse(origin)?;
+    ensure!(
+        url.scheme() == "http" && url.host_str().is_some_and(|s| s.ends_with(".localhost")),
+        "not a private loopback origin"
+    );
     ensure!(token.len() == 64, "invalid session token");
     Ok((child, origin.to_owned(), token.to_owned()))
+}
+
+fn client_for(origin: &str, ip: IpAddr) -> Result<Client> {
+    let url = Url::parse(origin)?;
+    let host = url.host_str().context("missing dashboard host")?;
+    let port = url.port_or_known_default().context("missing port")?;
+    Ok(Client::builder()
+        .no_proxy()
+        .resolve(host, (ip, port).into())
+        .build()?)
 }
 
 #[tokio::test]
@@ -61,9 +80,18 @@ async fn dashboard_is_read_only_session_scoped_and_rejects_cross_origin_requests
         anyhow::bail!("event was not accepted")
     };
 
-    let client = Client::builder().no_proxy().build()?;
-    let (mut child, origin, token) = start_dashboard(dir.path(), &key).await?;
+    let (mut child, origin, token) = start_dashboard(dir.path(), &key, 0).await?;
+    let client = client_for(&origin, Ipv4Addr::LOCALHOST.into())?;
     let scenario = async {
+        assert_eq!(
+            client_for(&origin, Ipv6Addr::LOCALHOST.into())?
+                .get(format!("{origin}/api/overview"))
+                .header("X-Atomik-Dashboard-Session", &token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
         let response = client.get(format!("{origin}/")).send().await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -146,9 +174,20 @@ async fn dashboard_is_read_only_session_scoped_and_rejects_cross_origin_requests
     child.kill().await?;
     result.context("dashboard test timed out")??;
 
-    let (mut restarted, new_origin, new_token) = start_dashboard(dir.path(), &key).await?;
+    let port = Url::parse(&origin)?
+        .port_or_known_default()
+        .context("port")?;
+    let (mut restarted, new_origin, new_token) = start_dashboard(dir.path(), &key, port).await?;
+    assert_ne!(origin, new_origin);
     assert_ne!(token, new_token);
     let status = client
+        .get(format!("{origin}/api/overview"))
+        .header("X-Atomik-Dashboard-Session", &new_token)
+        .send()
+        .await?
+        .status();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let status = client_for(&new_origin, Ipv4Addr::LOCALHOST.into())?
         .get(format!("{new_origin}/api/overview"))
         .header("X-Atomik-Dashboard-Session", token)
         .send()

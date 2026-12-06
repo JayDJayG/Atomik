@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["client"]
-client = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper-util", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+client = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper-util", "dep:hyper-rustls", "dep:rustls", "dep:serde_json", "dep:thiserror", "dep:tokio"]
 
 [dependencies]
 serde.workspace = true
@@ -15,11 +15,15 @@ bytes = { version = "1", optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["time"], optional = true }
 
 [dev-dependencies]
+axum-server.workspace = true
+rcgen.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt"] }

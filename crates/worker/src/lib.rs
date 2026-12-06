@@ -16,6 +16,8 @@ pub struct EventRecord {
     pub schema_version: u16,
     pub event_id: String,
     pub listener_id: String,
+    /// Signed for installed blueprints; only an unsigned receipt hint for built-ins.
+    /// Deduplicate handoffs by `event_id`, not this value.
     pub delivery_id: Option<String>,
     pub received_at: String,
     pub data: EventData,

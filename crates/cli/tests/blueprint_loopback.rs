@@ -1,7 +1,6 @@
 mod common;
 
 use anyhow::{Context, Result};
-use atomik_worker::WorkerClient;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -64,8 +63,9 @@ async fn scenario(
     .await?;
     assert!(manual.get("secret").is_none());
     let auth = operator(cmd().args(["worker", "add", "observer"]), None).await?;
-    let client = WorkerClient::new(
-        private.into(),
+    let client = common::worker_client(
+        dir,
+        private,
         auth["token"].as_str().context("missing worker token")?,
     )?;
     let listener = operator(
@@ -184,6 +184,12 @@ async fn scenario(
 
 #[tokio::test]
 async fn installed_blueprint_filters_before_inspection_and_worker_delivery() -> Result<()> {
+    with_build_services(scenario).await
+}
+
+async fn with_build_services(
+    run: impl AsyncFn(&Path, &str, &str, SocketAddrV4, SocketAddrV4) -> Result<()>,
+) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let master = atomik_core::generate_key()?;
     let secret = atomik_core::generate_key()?;
@@ -196,20 +202,121 @@ async fn installed_blueprint_filters_before_inspection_and_worker_delivery() -> 
         "Atomik gateway listening on http://",
     )
     .await?;
-    let (mut broker, private) = start_local(
-        inbox(dir.path(), &master).args(["worker", "serve", "--port", "0"]),
-        "Atomik worker service listening on http://",
-    )
-    .await?;
+    let (mut broker, private) = common::start_broker(dir.path(), &master).await?;
     let result = timeout(
         Duration::from_secs(30),
-        scenario(dir.path(), &master, &secret, public, private),
+        run(dir.path(), &master, &secret, public, private),
     )
     .await;
     broker.kill().await?;
     gateway.kill().await?;
     dir.close()?;
     result.context("blueprint loopback timed out")?
+}
+
+#[tokio::test]
+async fn large_ci_log_projects_only_failure_evidence() -> Result<()> {
+    with_build_services(ci_context_fixture).await
+}
+
+async fn ci_context_fixture(
+    root: &Path,
+    master: &str,
+    secret: &str,
+    public: SocketAddrV4,
+    private: SocketAddrV4,
+) -> Result<()> {
+    use std::fmt::Write;
+
+    let mut log = String::new();
+    for i in 0..1024 {
+        writeln!(
+            log,
+            "job=unit-tests shard={} PASS catalog::price_rule_{i:04} case_id={:05} elapsed={}ms",
+            i % 8,
+            i * 13,
+            1 + i * 17 % 97
+        )?;
+        if i == 100 {
+            log.push_str("WARN transient catalog lookup; retry succeeded; test passed\n");
+        }
+        if i == 617 {
+            log.push_str("FAIL ledger::refund_uses_settlement_rate\n  at tests/refunds.rs:217\n  AssertionError: expected 714 cents; got 741 cents\n");
+        }
+    }
+    log.push_str("SUMMARY passed=1024 failed=1\n");
+    // The CI adapter extracts the failure block; Atomik projects signed fields, not free text.
+    let mut block = log.lines().skip_while(|line| !line.starts_with("FAIL "));
+    let test = block
+        .next()
+        .and_then(|s| s.strip_prefix("FAIL "))
+        .context("missing failing test")?;
+    let location = block.next().context("missing location")?;
+    let error = block.next().context("missing assertion")?;
+    let evidence = json!({"test":test,"location":location,"error":error});
+    let fields = ["test", "location", "error"]
+        .map(|k| json!({"name":k,"path":format!("$.failure.{k}"),"type":"string"}));
+    let manifest = json!({
+        "schema_version":1,"name":"ci-failure","version":1,
+        "verify":{"scheme":"hmac-sha256","header":"X-Build-Signature","secret_ref":"BUILD"},
+        "event":{"path":"$.event","allow":["ci.failed"]},"delivery_id":"$.id",
+        "fields":fields
+    });
+    std::fs::write(root.join("ci.json"), serde_json::to_vec(&manifest)?)?;
+    let cmd = || inbox(root, master);
+    operator(cmd().args(["blueprint", "install", "ci.json"]), None).await?;
+    let auth = operator(cmd().args(["worker", "add", "triage"]), None).await?;
+    let listener = operator(
+        cmd()
+            .args(["worker", "listen", "triage"])
+            .env("PUBLIC_BASE_URL", format!("http://{public}")),
+        Some(json!({"blueprint":"ci-failure@1","max_events":1})),
+    )
+    .await?;
+    let body = serde_json::to_vec(
+        &json!({"event":"ci.failed","id":"fixture-1","log":log,"failure":evidence}),
+    )?;
+    assert_eq!(
+        post(
+            listener["url"].as_str().context("listener URL")?,
+            &body,
+            secret,
+            false
+        )
+        .await?
+        .0,
+        202
+    );
+    let client = common::worker_client(
+        root,
+        private,
+        auth["token"].as_str().context("worker token")?,
+    )?;
+    let claim = client
+        .wait_and_claim(30, 0)
+        .await?
+        .context("no failure record")?;
+    assert!(claim.record.missing_fields.is_empty() && claim.record.truncated_fields.is_empty());
+    let record = serde_json::to_value(&claim.record)?;
+    let fields = &record["data"]["fields"];
+    assert_eq!(fields, &evidence);
+    let field = |key: &str| fields[key].as_str().context("missing projected string");
+    let excerpt = format!(
+        "FAIL {}\n{}\n{}\n",
+        field("test")?,
+        field("location")?,
+        field("error")?
+    );
+    assert!(log.contains(&excerpt));
+    assert!(log.len() >= 64 * 1024 && serde_json::to_vec(&record)?.len() < 1024);
+    client.acknowledge(&claim).await?;
+    if std::env::var("ATOMIK_BENCH_EXPORT").as_deref() == Ok("1") {
+        println!(
+            "CI_CONTEXT_FIXTURE={}",
+            json!({"full":log,"excerpt":excerpt})
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -239,11 +346,7 @@ async fn fresh_wake_survives_offline_host_lost_ack_and_uncertain_finish() -> Res
         "Atomik gateway listening on http://",
     )
     .await?;
-    let (mut broker, private) = start_local(
-        cmd().args(["worker", "serve", "--port", "0"]),
-        "Atomik worker service listening on http://",
-    )
-    .await?;
+    let (mut broker, private) = common::start_broker(root, &master).await?;
     let result = timeout(
         Duration::from_secs(60),
         wake_scenario(root, &master, &key, &exe, public, private),
@@ -272,9 +375,9 @@ async fn wake_scenario(
     operator(cmd().args(["blueprint", "install", "build.json"]), None).await?;
     let auth = operator(cmd().args(["wake", "install", "wake.json"]), None).await?;
     let token = auth["token"].as_str().context("missing wake token")?;
-    let host = WorkerClient::new(private.into(), token)?;
+    let host = common::worker_client(root, private, token)?;
     let ordinary = operator(cmd().args(["worker", "add", "ordinary"]), None).await?;
-    let wrong = WorkerClient::new(private.into(), ordinary["token"].as_str().unwrap())?;
+    let wrong = common::worker_client(root, private, ordinary["token"].as_str().unwrap())?;
     assert!(matches!(
         wrong.claim_wake(1, 0).await,
         Err(atomik_worker::ClientError::Unauthorized)
@@ -336,10 +439,11 @@ async fn wake_scenario(
     assert!(wrong.begin_wake(id).await.is_err());
     assert_eq!(host.begin_wake(id).await?, WakePermit::AwaitingAck);
 
-    let serve = || {
+    let start_host = |bearer: &str| {
         let mut c = cmd();
         c.env_remove("INBOX_MASTER_KEY")
-            .env("ATOMIK_WAKE_TOKEN", token)
+            .env("ATOMIK_BROKER_CA", root.join("broker.pem"))
+            .env("ATOMIK_WAKE_TOKEN", bearer)
             .env("ATOMIK_COPILOT_TOKEN", "fixture-only")
             .args([
                 "agent",
@@ -362,8 +466,22 @@ async fn wake_scenario(
     };
     let registry = rusqlite::Connection::open(root.join("inbox.db"))?;
     registry.execute_batch("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF status ON jobs WHEN NEW.status='acknowledged' BEGIN SELECT RAISE(ABORT,'fixture ACK failure'); END;")?;
-    assert!(!serve().output().await?.status.success());
+    assert!(!start_host(token).output().await?.status.success());
     assert_eq!(operator(&mut show(id), None).await?["state"], "pending");
+    let rotated = operator(
+        cmd().args(["worker", "rotate", "wake:build-summary@1"]),
+        None,
+    )
+    .await?;
+    assert!(matches!(
+        host.begin_wake(id).await,
+        Err(atomik_worker::ClientError::Unauthorized)
+    ));
+    let new_token = rotated["token"]
+        .as_str()
+        .context("missing rotated credential")?;
+    let host = common::worker_client(root, private, new_token)?;
+    let serve = || start_host(new_token);
     registry.execute_batch(
         "DROP TRIGGER interrupt_ack; UPDATE jobs SET lease_until_ms=0 WHERE status='leased';",
     )?;

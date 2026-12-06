@@ -68,9 +68,15 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
+pub(crate) fn value(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice::<Unique>(bytes)
+        .map(|v| v.0)
+        .map_err(|_| Error::Invalid("expected JSON without duplicate keys"))
+}
+
 pub(crate) fn object(bytes: &[u8]) -> Result<Value> {
-    match serde_json::from_slice::<Unique>(bytes) {
-        Ok(Unique(v @ Value::Object(_))) => Ok(v),
+    match value(bytes)? {
+        v @ Value::Object(_) => Ok(v),
         _ => Err(Error::Invalid(
             "expected a JSON object without duplicate keys",
         )),

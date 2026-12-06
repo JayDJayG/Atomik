@@ -105,9 +105,30 @@ pub async fn run(command: Command) -> Result<()> {
         } => {
             let token = std::env::var("ATOMIK_WAKE_TOKEN")
                 .context("set ATOMIK_WAKE_TOKEN to the profile's host credential")?;
-            let client = WorkerClient::new(broker, &token)?;
+            let ca = std::env::var_os("ATOMIK_BROKER_CA")
+                .context("set ATOMIK_BROKER_CA to the trusted broker certificate PEM path")?;
+            let client = WorkerClient::new(
+                broker,
+                &token,
+                &std::fs::read(ca).context("reading broker trust anchor")?,
+            )?;
             let adapter = copilot::Copilot::new(&copilot)?;
-            let db = journal::Journal::open(&journal, &token)?;
+            let mut delay = 1;
+            let identity = loop {
+                match client.wake_identity().await.map_err(anyhow::Error::from) {
+                    Ok(id) => break id,
+                    Err(e) if !once && transient(&e) => {
+                        eprintln!("wake broker unavailable; retrying identity check in {delay}s");
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                            result = stop_signal() => return Ok(result?),
+                        }
+                        delay = (delay * 2).min(30);
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let db = journal::Journal::open(&journal, &identity)?;
             let service = async {
                 if once {
                     return cycle(&db, &client, &adapter, 0).await;

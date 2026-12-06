@@ -14,6 +14,7 @@ anyhow = "1"
 atomik-core = { path = "../core" }
 atomik-worker = { path = "../worker" }
 axum = "0.8"
+axum-server.workspace = true
 clap = { version = "4", features = ["derive"] }
 rmcp = { version = "3", default-features = false, features = ["server", "macros", "schemars", "transport-io"] }
 schemars.workspace = true
@@ -30,5 +31,6 @@ tempfile = "3"
 process-wrap = { version = "11", features = ["tokio1"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process"] }

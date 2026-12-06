@@ -7,7 +7,6 @@ use anyhow::{Context, Result, ensure};
 use atomik_worker::EventRecord;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 const APP_ID: i32 = 0x41544d57; // ATMW; never adopt a registry or another application's DB.
 
@@ -17,7 +16,7 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn open(path: &Path, token: &str) -> Result<Self> {
+    pub fn open(path: &Path, identity: &[u8; 32]) -> Result<Self> {
         let mut name = path.as_os_str().to_owned();
         name.push(".host.lock");
         let lock = OpenOptions::new()
@@ -31,7 +30,6 @@ impl Journal {
         let mut db = Connection::open(path)?;
         let tx = db.transaction()?;
         let app: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        let identity = Sha256::digest(token.as_bytes());
         if app == 0 {
             ensure!(
                 !tx.query_row(
@@ -54,7 +52,7 @@ impl Journal {
                     && tx.query_row("SELECT token_digest FROM host", [], |r| r
                         .get::<_, Vec<u8>>(0))?
                         == identity.as_slice(),
-                "not the journal for this wake credential"
+                "not the journal for this wake host"
             );
         }
         tx.commit()?;
@@ -139,7 +137,7 @@ mod tests {
     fn redelivery_preserves_the_original_decision_and_pending_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("host.db");
-        let journal = Journal::open(&path, "fixture-host")?;
+        let journal = Journal::open(&path, &[1; 32])?;
         journal.record(&event("evt_first", "push"))?;
         journal.record(&event("evt_next", "issues"))?;
         journal.record(&event("evt_first", "later-copy"))?;
@@ -152,7 +150,7 @@ mod tests {
         journal.set(&id, "succeeded", Some("done"))?;
         drop(journal);
 
-        let reopened = Journal::open(&path, "fixture-host")?;
+        let reopened = Journal::open(&path, &[1; 32])?;
         reopened.record(&event("evt_first", "push"))?;
         assert_eq!(reopened.next()?.unwrap().0, "evt_next");
         let receipt = show(&path, &id)?;
@@ -165,16 +163,16 @@ mod tests {
     fn only_the_owning_host_can_recover_an_interrupted_run() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("host.db");
-        let journal = Journal::open(&path, "first-host")?;
+        let journal = Journal::open(&path, &[1; 32])?;
         journal.record(&event("evt_running", "push"))?;
         journal.set("evt_running", "running", None)?;
         journal.record(&event("evt_pending", "issues"))?;
-        assert!(Journal::open(&path, "first-host").is_err());
+        assert!(Journal::open(&path, &[1; 32]).is_err());
         drop(journal);
-        assert!(Journal::open(&path, "other-host").is_err());
+        assert!(Journal::open(&path, &[2; 32]).is_err());
         assert_eq!(show(&path, "evt_running")?["state"], "running");
 
-        let recovered = Journal::open(&path, "first-host")?;
+        let recovered = Journal::open(&path, &[1; 32])?;
         assert_eq!(show(&path, "evt_running")?["state"], "unknown");
         assert_eq!(recovered.next()?.unwrap().0, "evt_pending");
         Ok(())

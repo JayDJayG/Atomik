@@ -1,5 +1,6 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
+use anyhow::Context;
 use atomik_core::{Error, Registry};
 use atomik_worker::{
     AckRequest, ClaimRequest, MAX_LEASE_SECONDS, MAX_WAIT_MS, PublishReceipt, PublishRequest,
@@ -85,6 +86,15 @@ async fn begin_wake(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(permit)).into_response())
 }
 
+async fn wake_identity(
+    State(db): State<Registry>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = credential(&headers).map_err(failure)?;
+    let identity = blocking(move || db.authorize_worker(&token)?.wake_identity()).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(identity)).into_response())
+}
+
 async fn ack(
     State(registry): State<Registry>,
     headers: HeaderMap,
@@ -135,11 +145,19 @@ async fn receipt(
 }
 
 pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
+    let cert = std::env::var_os("ATOMIK_BROKER_CERT")
+        .context("set ATOMIK_BROKER_CERT to the broker certificate chain PEM path")?;
+    let key = std::env::var_os("ATOMIK_BROKER_KEY")
+        .context("set ATOMIK_BROKER_KEY to the broker private key PEM path")?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+        .await
+        .context("loading broker TLS identity")?;
     let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let app = Router::new()
         .route("/v1/claims", post(claim))
         .route("/v1/acks", post(ack))
         .route("/v1/wakes/claims", post(wake_claim))
+        .route("/v1/wakes/identity", post(wake_identity))
         .route("/v1/wakes/{id}/begin", post(begin_wake))
         .layer(DefaultBodyLimit::max(2048))
         .merge(
@@ -151,10 +169,12 @@ pub async fn serve(registry: Registry, port: u16) -> anyhow::Result<()> {
         )
         .with_state(registry);
     eprintln!(
-        "Atomik worker service listening on http://{}",
+        "Atomik worker service listening on https://{}",
         socket.local_addr()?
     );
-    axum::serve(socket, app).await?;
+    axum_server::from_tcp_rustls(socket.into_std()?, tls)?
+        .serve(app.into_make_service())
+        .await?;
     Ok(())
 }
 

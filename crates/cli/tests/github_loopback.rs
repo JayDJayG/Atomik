@@ -3,7 +3,7 @@ use common::{inbox, operator, start_local, tool};
 use std::{net::SocketAddrV4, path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use atomik_worker::{ClientError, EventData, EventRecord, WorkerClient};
+use atomik_worker::{ClientError, EventData, EventRecord};
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -121,7 +121,13 @@ async fn exercise(peer: &Peer<RoleClient>, origin: &str) -> Result<()> {
         retry["status"] == "duplicate" && retry["event_id"] == event_id,
         "redelivery did not return the original event"
     );
-    github.send("check_suite", 5, &success, 410).await?;
+    assert_eq!(
+        github.send("check_suite", 5, &success, 200).await?["event_id"],
+        event_id
+    );
+    let mut next = success.clone();
+    next["check_suite"]["id"] = json!(43);
+    github.send("check_suite", 6, &next, 410).await?;
 
     let stored = tool(peer, "get_listener", object!({"listener_id": id})).await?;
     let events = stored["events"]
@@ -220,18 +226,21 @@ async fn worker_scenario(
     let a = operator(cmd().args(["worker", "add", "app-a"]), None).await?;
     let b = operator(cmd().args(["worker", "add", "app-b"]), None).await?;
     let token = a["token"].as_str().context("missing operator token")?;
-    let client = || WorkerClient::new(private.into(), token);
-    let other = WorkerClient::new(
-        private.into(),
+    let client = || common::worker_client(dir, private, token);
+    let other = common::worker_client(
+        dir,
+        private,
         b["token"].as_str().context("missing second token")?,
     )?;
     let invalid = format!("wrk_{}", atomik_core::generate_key()?);
-    assert!(
-        matches!(WorkerClient::new(public.into(), &invalid)?.wait_and_claim(5, 0).await,
-        Err(ClientError::Status(s)) if s.as_u16() == 404)
-    );
     assert!(matches!(
-        WorkerClient::new(private.into(), &invalid)?
+        common::worker_client(dir, public, &invalid)?
+            .wait_and_claim(5, 0)
+            .await,
+        Err(ClientError::Transport(_))
+    ));
+    assert!(matches!(
+        common::worker_client(dir, private, &invalid)?
             .wait_and_claim(5, 0)
             .await,
         Err(ClientError::Unauthorized)
@@ -346,6 +355,12 @@ async fn worker_scenario(
         )?,
         "outside application policy"
     );
+    let (waiting, revoked) = tokio::join!(restarted.wait_and_claim(5, 4000), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        operator(cmd().args(["worker", "revoke", "app-a"]), None).await
+    });
+    revoked?;
+    assert!(matches!(waiting, Err(ClientError::Unauthorized)));
     Ok(())
 }
 
@@ -359,11 +374,7 @@ async fn application_handoff_over_loopback() -> Result<()> {
         "Atomik gateway listening on http://",
     )
     .await?;
-    let (mut broker, private) = start_local(
-        cmd().args(["worker", "serve", "--port", "0"]),
-        "Atomik worker service listening on http://",
-    )
-    .await?;
+    let (mut broker, private) = common::start_broker(dir.path(), &key).await?;
     let result = timeout(
         Duration::from_secs(30),
         worker_scenario(dir.path(), &key, public, private),

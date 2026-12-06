@@ -50,6 +50,41 @@ fn first_http_attempt_distinguishes_acceptance_retry_and_permanent_failure()
 }
 
 #[test]
+fn rotation_fences_existing_queue_handles_and_preserves_receipts_and_grants()
+-> atomik_core::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Registry::open(
+        dir.path().join("registry.db"),
+        MasterKey::from_hex(&generate_key()?)?,
+    )?;
+    let token = db.add_consumer("reporter")?;
+    let old = db.authorize_worker(&token)?;
+    db.install_destination(POLICY)?;
+    db.grant_publish("reporter", DEST)?;
+    let msg = message("existing");
+    let id = old.publish(&msg)?.message_id;
+    db.revoke_consumer("reporter")?;
+    assert!(matches!(
+        db.authorize_worker(&token),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(old.try_claim(1), Err(Error::WorkerUnauthorized)));
+    assert!(matches!(
+        old.acknowledge("event", "lease"),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(
+        old.outbox_receipt(&id),
+        Err(Error::WorkerUnauthorized)
+    ));
+    assert!(matches!(old.publish(&msg), Err(Error::WorkerUnauthorized)));
+    let current = db.authorize_worker(&db.rotate_consumer("reporter")?)?;
+    assert_eq!(current.publish(&msg)?.message_id, id);
+    assert!(matches!(old.try_claim(1), Err(Error::WorkerUnauthorized)));
+    Ok(())
+}
+
+#[test]
 fn operator_policies_cannot_configure_unprotected_or_credential_bearing_urls() {
     let dir = tempfile::tempdir().unwrap();
     let db = Registry::open(

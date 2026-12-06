@@ -3,7 +3,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use atomik_core::{DeliveryHeaders, MasterKey, Registry};
-use atomik_worker::{ClientError, OutboxState, PublishRequest, WorkerClient};
+use atomik_worker::{ClientError, OutboxState, PublishRequest};
 use axum::{
     Router,
     body::Bytes,
@@ -12,7 +12,7 @@ use axum::{
     response::Redirect,
     routing::post,
 };
-use common::{inbox, operator, start_local};
+use common::{inbox, operator};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -87,15 +87,12 @@ async fn dispatch_signed_replies_and_do_not_follow_redirects() -> Result<()> {
             first: Arc::new(true.into()),
         });
     let receiver = tokio::spawn(async move { axum::serve(socket, mock).await });
-    let (mut broker, private) = start_local(
-        cmd().args(["worker", "serve", "--port", "0"]),
-        "Atomik worker service listening on http://",
-    )
-    .await?;
+    let (mut broker, private) = common::start_broker(path, &master).await?;
     let scenario = async {
         let worker = operator(cmd().args(["worker", "add", "app"]), None).await?;
-        let client = WorkerClient::new(
-            private.into(),
+        let client = common::worker_client(
+            path,
+            private,
             worker["token"].as_str().context("missing worker token")?,
         )?;
         let mut policy: Value = serde_json::from_slice(include_bytes!(

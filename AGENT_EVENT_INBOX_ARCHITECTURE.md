@@ -148,7 +148,7 @@ These are storage and wire fields, independent of the Rust types chosen for them
 Audit actions: `listener.created`, `listener.cancelled`, `listener.expired`, `event.received`, `event.rejected`, `event.matched`, `event.skipped`, `run.started`, `run.finished`, `run.failed`.
 
 **Constraints**
-- Unique index on `(listener_id, idempotency_key)` → a verified retry of an accepted delivery gets `200` with the original event ID even after expiry; a new signed delivery to an inactive listener gets `410`.
+- Atomically deduplicate per listener by verified body fingerprint (built-ins) or signed delivery ID (installed sources). A verified retry gets `200` with the original event ID even after expiry; a new signed delivery to an inactive listener gets `410`.
 - Payload size cap: 256 KB (default). Reject larger with `413`.
 - The two built-ins derive a listener signing secret using domain-separated HMAC-SHA256 keyed by `INBOX_MASTER_KEY`. Installed blueprints instead reference a source-specific signing key supplied to the gateway, never to the agent. A separate key-check tag prevents accidentally opening the database with a different registry master key.
 
@@ -215,8 +215,8 @@ Users choose trusted services. A local operator installs an immutable declarativ
 
 | Blueprint | Verify | Idempotency | Filter examples |
 |---|---|---|---|
-| `webhook` | HMAC-SHA256 of raw body in `X-Signature-256: sha256=<hex>` (configurable header) **or** bearer token | `X-Idempotency-Key` header if present | JSONPath equality: `{ "$.status": "paid" }` |
-| `github` | `X-Hub-Signature-256` HMAC-SHA256 | `X-GitHub-Delivery` | `event` (from `X-GitHub-Event`), `action`, `conclusion`, `repository`, `branch` |
+| `webhook` | HMAC-SHA256 of raw body in `X-Signature-256: sha256=<hex>` | Verified body fingerprint; optional unsigned receipt hint | JSONPath equality: `{ "$.status": "paid" }` |
+| `github` | `X-Hub-Signature-256` HMAC-SHA256 | Verified body fingerprint; `X-GitHub-Delivery` is an unsigned hint | `issues`, `check_suite`, `push`: header must agree with signed body shape; `action`, `conclusion`, `repository`, `branch` |
 | `stripe` | `Stripe-Signature` (t=…, v1=…) with 5-min tolerance | Stripe `event.id` | `type` (e.g. `payment_intent.succeeded`), metadata keys |
 | `oauth_callback` | GET redirect; check `state` against the initiating flow | Consume bound state once; never use the raw authorization code as a stored key | none; always single-use (`max_events` forced to 1) |
 
@@ -239,7 +239,7 @@ Handler steps (must respond within ~2s; never wait on the agent):
 1. Look up listener; 404 if unknown, 410 for a new delivery after expiry/cancellation.
 2. Enforce method, content-length cap, per-listener rate limit (default 30 req/min).
 3. Verify using the blueprint's scheme and the raw body for signatures.
-4. Parse verified data and check the provider's idempotency key, if available.
+4. Parse verified data and look up its per-listener body fingerprint or signed delivery ID.
 5. Apply the blueprint filter.
 6. In one transaction, recheck status, TTL, and remaining capacity; persist the event and dispatch job; increment `event_count`; expire if `event_count >= max_events`.
 7. After commit, return `202 { "event_id": ... }` for a matched webhook or the confirmation page for an OAuth callback.
@@ -252,7 +252,7 @@ Handler steps (must respond within ~2s; never wait on the agent):
 
 `inbox worker listen NAME` binds a new listener to an operator-provisioned consumer. Binding is not an MCP tool or a webhook field. Manual jobs, including all jobs migrated from schema v1, stay `held` with no owner. Accepted worker jobs transition `pending → leased → acknowledged`. Expired leases can be claimed again, with the same event ID and a new random token. Listener expiry or cancellation does not revoke already accepted jobs.
 
-The private broker runs separately from webhook ingress. A bearer token selects one consumer; neither claim nor ACK accepts a consumer name. A SQLite write transaction selects and leases one eligible job. ACK checks the owner, event ID, token digest, and unexpired deadline in one transaction. Only credential and lease-token digests are stored. Audit rows record claims and acknowledgments, not tokens.
+The private broker runs separately from webhook ingress. Clients authenticate its TLS certificate against a provisioned trust anchor before sending a bearer. The bearer selects one consumer; neither claim nor ACK accepts a consumer name. Credential rotation and revocation preserve the consumer ID; each broker operation checks the current digest in its transaction. A SQLite write transaction selects and leases one eligible job. ACK checks the owner, event ID, token digest, and unexpired deadline in one transaction. Only credential and lease-token digests are stored. Audit rows record claims and acknowledgments, not tokens.
 
 The application receives a bounded, versioned record rather than a copy of the stored payload. It commits either a downstream job or a skip reason keyed by Atomik event ID **before** ACK. This makes a crash between its commit and ACK recoverable without double-enqueueing. Policy and execution are outside the broker. See the [operator setup, Rust client, and wire contract](USAGE.md#delivering-events-to-an-application-worker).
 
@@ -456,6 +456,6 @@ inbox replay <event_id>    # planned for agent runs; not a way to dispatch held 
 
 ### Which choices are defaults? (sections 4, 5, 9, 12–17)
 
-Rust is a project decision, not a default to revisit when choosing a library. SQLite, a polled job table, and a development tunnel are choices for a single installation, not requirements of an event inbox. Atomik's MCP process, gateway, and private broker share a durable registry and master key. Consuming applications need neither: give them only their scoped worker token. Try a worker restart, a sleeping host, and a burst at the proposed limits. Measure acknowledgement latency, queue depth, and recovery before treating the payload cap, TTL, concurrency, timeout, or retention defaults as adequate.
+Rust is a project decision, not a default to revisit when choosing a library. SQLite, a polled job table, and a development tunnel are choices for a single installation, not requirements of an event inbox. Atomik's MCP process, gateway, and private broker share a durable registry and master key. Consuming applications need neither: give them their scoped worker token and the broker's public TLS trust anchor. Try a worker restart, a sleeping host, and a burst at the proposed limits. Measure acknowledgement latency, queue depth, and recovery before treating the payload cap, TTL, concurrency, timeout, or retention defaults as adequate.
 
 A hosted gateway cannot assume access to a user's authenticated local Copilot CLI, workspace, or SQLite file. Tenant isolation, a remote runner, additional transports, and live notifications need their own designs; swapping the database alone will not provide them.

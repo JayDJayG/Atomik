@@ -6,6 +6,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription, crypto,
@@ -133,6 +134,9 @@ impl Registry {
         }
         if version < 5 {
             tx.execute_batch(include_str!("wake_v5.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("security_v6.sql"))?;
         }
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
@@ -365,7 +369,7 @@ impl Registry {
                 m.verify(header(m.signature_header())?, body)?;
                 let payload = crate::signed_json::object(body)?;
                 let (key, event) = m.identify(&payload)?;
-                return Ok((Some(key.to_owned()), Some(event.to_owned()), Some(payload)));
+                return Ok((Some(key.to_owned()), Some(event.to_owned()), payload));
             }
             let github = request.blueprint == Blueprint::Github;
             let signature = header(if github {
@@ -391,9 +395,10 @@ impl Registry {
             {
                 return Err(Error::Invalid("invalid or missing delivery headers"));
             }
-            Ok((key.map(str::to_owned), event.map(str::to_owned), None))
+            let payload = crate::signed_json::value(body)?;
+            Ok((key.map(str::to_owned), event.map(str::to_owned), payload))
         })();
-        let (key, event, parsed) = match verified {
+        let (key, event, payload) = match verified {
             Ok(v) => v,
             Err(e) => {
                 audit(&tx, id, "event.rejected", None)?;
@@ -401,15 +406,29 @@ impl Registry {
                 return Err(e);
             }
         };
-        if let Some(key) = &key
-            && let Some(event_id) = tx
-                .query_row(
-                    "SELECT id FROM events WHERE listener_id=?1 AND delivery_key=?2",
-                    params![id, key],
-                    |r| r.get(0),
-                )
-                .optional()?
-        {
+        let builtin = installed
+            .is_none()
+            .then(|| (Sha256::digest(body), payload.to_string()));
+        let duplicate: Option<String> = if let Some((hash, normalized)) = &builtin {
+            // Before v6 only normalized JSON survived. Prefer the original receipt
+            // for a legacy retry, without treating its unsigned header as identity.
+            tx.query_row(
+                "SELECT id FROM events WHERE listener_id=?1 AND
+                (body_digest=?2 OR (body_digest IS NULL AND payload=?3))
+                ORDER BY (delivery_key IS ?4) DESC,rowid LIMIT 1",
+                params![id, hash.as_slice(), normalized, key],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT id FROM events WHERE listener_id=?1 AND delivery_key=?2",
+                params![id, key],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(event_id) = duplicate {
             tx.commit()?;
             return Ok(Delivery::Duplicate { event_id });
         }
@@ -417,12 +436,7 @@ impl Registry {
             tx.commit()?;
             return Err(Error::Gone);
         }
-        let Some(payload) = parsed.or_else(|| serde_json::from_slice::<Value>(body).ok()) else {
-            audit(&tx, id, "event.rejected", None)?;
-            tx.commit()?;
-            return Err(Error::Invalid("expected a signed JSON payload"));
-        };
-        let (summary, projection, stored_payload) = if let Some(m) = &installed {
+        let (summary, projection) = if let Some(m) = &installed {
             let now = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
             match m.project(
                 &request,
@@ -433,7 +447,6 @@ impl Registry {
                 Ok(Some(data)) => (
                     Some(serde_json::to_string(&data).map_err(|_| Error::Corrupt)?),
                     Some(record::Projection::from(data)),
-                    "null".to_owned(), // Installed sources never persist their raw body.
                 ),
                 Ok(None) => {
                     audit(&tx, id, "event.skipped", None)?;
@@ -460,7 +473,7 @@ impl Registry {
                 .as_ref()
                 .map(|_| record::builtin(&request.blueprint, event.as_deref(), &payload))
                 .transpose()?;
-            (summary, projection, payload.to_string())
+            (summary, projection)
         };
         if let Some(profile) = &request.wake_profile
             && tx.execute("UPDATE wake_profiles SET remaining=remaining-1 WHERE reference=?1 AND disabled=0 AND remaining>0", [profile])? == 0 {
@@ -468,9 +481,14 @@ impl Registry {
             return Err(Error::Gone);
         }
         let event_id = crypto::new_id("evt")?;
-        let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary)
-            VALUES (?1,?2,?3,?4,?5) RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',received_at,'unixepoch')",
-            params![event_id,id,key,stored_payload,summary], |r| r.get::<_,String>(0))?;
+        let (body_digest, stored_payload) = builtin
+            .as_ref()
+            .map(|(h, s)| (Some(h.as_slice()), s.as_str()))
+            .unwrap_or((None, "null"));
+        let signed_key = installed.as_ref().and(key.as_ref());
+        let received_at = tx.query_row("INSERT INTO events(id,listener_id,delivery_key,payload,summary,body_digest)
+            VALUES (?1,?2,?3,?4,?5,?6) RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',received_at,'unixepoch')",
+            params![event_id,id,signed_key,stored_payload,summary,body_digest], |r| r.get::<_,String>(0))?;
         if let Some(owner) = consumer {
             let record = projection.ok_or(Error::Corrupt)?.into_record(
                 event_id.clone(),
@@ -536,12 +554,20 @@ mod tests {
         )?;
         drop(v1);
 
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(key.signing_secret(old_id).as_bytes()).unwrap();
-        mac.update(b"{}");
-        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let sign = |body: &[u8]| {
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(key.signing_secret(old_id).as_bytes()).unwrap();
+            mac.update(body);
+            format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+        };
+        let retry = sign(b"{ }");
+        let signature = sign(b"{\"new\":true}");
         let registry = Registry::open(&path, key)?;
         let token = registry.add_consumer("application")?;
+        assert!(
+            matches!(registry.deliver(old_id, DeliveryHeaders {signature: Some(&retry), ..Default::default()}, b"{ }")?,
+            Delivery::Duplicate { event_id } if event_id == "old-event")
+        );
         assert!(matches!(
             registry.deliver(
                 old_id,
@@ -549,7 +575,7 @@ mod tests {
                     signature: Some(&signature),
                     ..Default::default()
                 },
-                b"{}"
+                b"{\"new\":true}"
             )?,
             Delivery::Accepted { .. }
         ));

@@ -1,5 +1,6 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
+use anyhow::Context;
 use atomik_core::{ActivityQuery, ConnectionQuery, Dashboard};
 use axum::{
     Json, Router,
@@ -78,7 +79,7 @@ async fn protect(State(state): State<AppState>, request: Request<Body>, next: Ne
         ("cross-origin-opener-policy", "same-origin"),
         (
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; worker-src 'none'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         ),
     ] {
         headers.insert(
@@ -148,9 +149,26 @@ async fn message(
         .map(Json)
 }
 
+async fn shutdown() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("shutdown signal: {error}");
+    }
+}
+
 pub async fn serve(dashboard: Dashboard, port: u16) -> anyhow::Result<()> {
-    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let host = socket.local_addr()?.to_string();
+    let v4 = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let port = v4.local_addr()?.port();
+    // Browsers can use either loopback address for .localhost. Own both before
+    // printing the link; another local service must not answer for this origin.
+    let v6 = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+        .await
+        .context("dashboard needs the same port available on IPv4 and IPv6 loopback")?;
+    // A previous occupant of the port may have installed a browser service worker.
+    // Use a fresh browser origin independent of the bearer, even at a fixed port.
+    let mut host = format!("atomik-{}.localhost", &atomik_core::generate_key()?[..32]);
+    if port != 80 {
+        host.push_str(&format!(":{port}"));
+    }
     let session_key = atomik_core::generate_key()?;
     let token = hex::encode(mac(&session_key).finalize().into_bytes());
     let state = AppState {
@@ -171,13 +189,10 @@ pub async fn serve(dashboard: Dashboard, port: u16) -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), protect))
         .with_state(state.clone());
     eprintln!("Atomik dashboard listening on {}/#{token}", state.origin);
-    axum::serve(socket, app)
-        .with_graceful_shutdown(async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                eprintln!("shutdown signal: {error}");
-            }
-        })
-        .await?;
+    tokio::try_join!(
+        axum::serve(v4, app.clone()).with_graceful_shutdown(shutdown()),
+        axum::serve(v6, app).with_graceful_shutdown(shutdown()),
+    )?;
     Ok(())
 }
 
