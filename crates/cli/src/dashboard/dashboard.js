@@ -108,6 +108,7 @@ function plural(value, singular, pluralForm = `${singular}s`) {
 function deliveryName(delivery) {
   if (delivery.mode === "worker") return `Worker · ${delivery.consumer}`;
   if (delivery.mode === "fresh") return `Agent profile · ${delivery.profile}`;
+  if (delivery.mode === "resume") return `Resume · ${delivery.profile} · ${delivery.session_id}`;
   return "Manual inspection";
 }
 

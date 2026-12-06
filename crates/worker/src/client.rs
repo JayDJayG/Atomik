@@ -223,6 +223,13 @@ impl WorkerClient {
         if claim.record.schema_version != RECORD_VERSION {
             return Err(ClientError::Invalid("unsupported event record version"));
         }
+        if !claim
+            .session_id
+            .as_deref()
+            .is_none_or(crate::valid_session_id)
+        {
+            return Err(ClientError::Invalid("invalid bound session UUID"));
+        }
         Ok(Some(claim))
     }
 

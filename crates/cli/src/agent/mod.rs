@@ -1,7 +1,8 @@
 mod copilot;
 mod journal;
+mod sessions;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use atomik_worker::{ClientError, WakePermit, WorkerClient};
 use clap::Subcommand;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -19,6 +20,9 @@ pub enum Command {
         /// Attempt one cycle without long polling, then exit.
         #[arg(long)]
         once: bool,
+        /// Operator allowlist of full session IDs, Copilot homes and working directories.
+        #[arg(long)]
+        sessions: Option<PathBuf>,
     },
     /// Read a run receipt from the host journal (no credentials needed).
     Show {
@@ -26,15 +30,42 @@ pub enum Command {
         journal: PathBuf,
         event_id: String,
     },
+    /// Launch the originating chat with a trusted per-session Atomik MCP binding.
+    Chat {
+        #[arg(long)]
+        sessions: PathBuf,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        copilot: PathBuf,
+    },
 }
 
 async fn dispatch(
     db: &journal::Journal,
     client: &WorkerClient,
     adapter: &copilot::Copilot,
+    sessions: &sessions::Sessions,
 ) -> Result<bool> {
-    let Some((id, data)) = db.next()? else {
+    let Some((id, data, session_id)) = db.next()? else {
         return Ok(false);
+    };
+    let session = match session_id.as_deref().map(|id| sessions.get(id)).transpose() {
+        Ok(session) => session,
+        Err(e) => {
+            db.set(&id, "failed", Some(&e.to_string()))?;
+            return Ok(true);
+        }
+    };
+    let _lock = if let Some(session) = session {
+        let Some(lock) = session.lock()? else {
+            eprintln!("bound session is in use; keeping {id} pending");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Ok(true);
+        };
+        Some(lock)
+    } else {
+        None
     };
     match client.begin_wake(&id).await? {
         WakePermit::AwaitingAck => return Ok(false),
@@ -44,9 +75,27 @@ async fn dispatch(
             Some("launch permission already issued; reconcile before retrying"),
         )?,
         WakePermit::Skipped => db.set(&id, "skipped", Some("wake expired or trust withdrawn"))?,
-        WakePermit::Fresh { instruction, .. } => {
+        permit @ (WakePermit::Fresh { .. } | WakePermit::Resume { .. }) => {
+            let instruction = match &permit {
+                WakePermit::Fresh { instruction, .. } => {
+                    ensure!(session_id.is_none(), "broker changed the bound wake mode");
+                    instruction
+                }
+                WakePermit::Resume {
+                    instruction,
+                    session_id: target,
+                    ..
+                } => {
+                    ensure!(
+                        Some(target) == session_id.as_ref(),
+                        "broker changed the bound session"
+                    );
+                    instruction
+                }
+                _ => unreachable!(),
+            };
             db.set(&id, "running", None)?;
-            match adapter.run(&instruction, &data).await {
+            match adapter.run(instruction, &data, session).await {
                 Ok(summary) => db.set(&id, "succeeded", Some(&summary))?,
                 Err(e) => db.set(&id, "failed", Some(&e.to_string()))?,
             }
@@ -60,14 +109,15 @@ async fn cycle(
     client: &WorkerClient,
     adapter: &copilot::Copilot,
     wait: u32,
+    sessions: &sessions::Sessions,
 ) -> Result<()> {
-    if dispatch(db, client, adapter).await? {
+    if dispatch(db, client, adapter, sessions).await? {
         return Ok(());
     }
     if let Some(claim) = client.claim_wake(30, wait).await? {
-        db.record(&claim.record)?;
+        db.record(&claim.record, claim.session_id.as_deref())?;
         client.acknowledge(&claim).await?;
-        dispatch(db, client, adapter).await?;
+        dispatch(db, client, adapter, sessions).await?;
     }
     Ok(())
 }
@@ -93,6 +143,14 @@ async fn stop_signal() -> std::io::Result<()> {
 
 pub async fn run(command: Command) -> Result<()> {
     match command {
+        Command::Chat {
+            sessions,
+            session_id,
+            copilot,
+        } => {
+            let sessions = sessions::Sessions::load(&sessions)?;
+            copilot::chat(&copilot, sessions.get(&session_id)?).await?;
+        }
         Command::Show { journal, event_id } => println!(
             "{}",
             serde_json::to_string_pretty(&journal::show(&journal, &event_id)?)?
@@ -102,7 +160,13 @@ pub async fn run(command: Command) -> Result<()> {
             copilot,
             broker,
             once,
+            sessions,
         } => {
+            let sessions = sessions
+                .as_deref()
+                .map(sessions::Sessions::load)
+                .transpose()?
+                .unwrap_or_default();
             let token = std::env::var("ATOMIK_WAKE_TOKEN")
                 .context("set ATOMIK_WAKE_TOKEN to the profile's host credential")?;
             let ca = std::env::var_os("ATOMIK_BROKER_CA")
@@ -131,11 +195,11 @@ pub async fn run(command: Command) -> Result<()> {
             let db = journal::Journal::open(&journal, &identity)?;
             let service = async {
                 if once {
-                    return cycle(&db, &client, &adapter, 0).await;
+                    return cycle(&db, &client, &adapter, 0, &sessions).await;
                 }
                 let mut delay = 1;
                 loop {
-                    match cycle(&db, &client, &adapter, 30_000).await {
+                    match cycle(&db, &client, &adapter, 30_000, &sessions).await {
                         Ok(()) => delay = 1,
                         Err(e) if transient(&e) => {
                             eprintln!(

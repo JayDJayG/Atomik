@@ -86,6 +86,7 @@ pub enum Wake {
     #[default]
     Manual,
     Fresh,
+    Resume,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -97,16 +98,16 @@ pub struct ListenRequest {
     pub params: Params,
     /// GitHub named fields or simple $.field.path equality for generic webhooks.
     pub filter: Option<BTreeMap<String, Value>>,
-    /// Manual inspection note. For fresh runs omit this: the profile fixes the instruction.
+    /// Manual inspection note. For agent runs omit this: the profile fixes the instruction.
     #[serde(default)]
     pub on_event: String,
-    /// Manual inspection (default), or fresh on an explicitly approved agent host.
+    /// Manual (default), fresh, or resume the trusted caller session if the profile allows it.
     #[serde(default)]
     pub wake: Wake,
-    /// Exact operator-installed wake profile, required only for fresh runs.
+    /// Exact operator-installed wake profile, required for agent runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_profile: Option<String>,
-    /// Must be empty. Fresh v1 runs have no tools.
+    /// Must be empty. Event-triggered runs have no tools.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     /// Duration such as 15m, 2h, or 7d. Default 1h; range 1m through 7d.
@@ -158,7 +159,7 @@ impl ListenRequest {
                     "manual listeners need on_event (1..4096 bytes) and no wake_profile",
                 ));
             }
-            Wake::Fresh
+            Wake::Fresh | Wake::Resume
                 if !self.on_event.is_empty()
                     || !self
                         .wake_profile
@@ -167,7 +168,7 @@ impl ListenRequest {
                     || !matches!(self.blueprint, Blueprint::Installed(_)) =>
             {
                 return Err(Error::Invalid(
-                    "fresh requires an installed blueprint, a pinned wake_profile and no caller instruction",
+                    "agent wakes require an installed blueprint, a pinned wake_profile and no caller instruction",
                 ));
             }
             _ => {}

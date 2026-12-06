@@ -246,7 +246,7 @@ fn unsupported_grants_and_wakes_are_not_silently_downgraded() {
         ));
     }
     let mut bad = args.clone();
-    bad["wake"] = json!("resume");
+    bad["wake"] = json!("notify");
     assert!(serde_json::from_value::<ListenRequest>(bad).is_err());
     let expired = db
         .listen(request(args.clone()), "http://localhost")

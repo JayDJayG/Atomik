@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription, crypto,
-    manifest, record,
+    Blueprint, Error, ListenRequest, MAX_BODY, MasterKey, Result, WorkerSubscription,
+    blueprint::Wake, crypto, manifest, record,
 };
 
 #[derive(Clone)]
@@ -27,6 +27,8 @@ pub struct Created {
     pub url: String,
     pub expires_at: String,
     pub wake: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_fallback: Option<&'static str>,
     pub delivery: DeliveryTarget,
     pub setup_hint: &'static str,
 }
@@ -37,14 +39,28 @@ pub enum DeliveryTarget {
     Manual,
     Worker { consumer: String },
     Fresh { profile: String },
+    Resume { profile: String, session_id: String },
 }
 
 impl From<Option<String>> for DeliveryTarget {
     fn from(consumer: Option<String>) -> Self {
+        Self::for_listener(consumer, None)
+    }
+}
+
+impl DeliveryTarget {
+    pub(crate) fn for_listener(consumer: Option<String>, session_id: Option<String>) -> Self {
         match consumer {
-            Some(consumer) if consumer.starts_with(crate::wake::PREFIX) => Self::Fresh {
-                profile: consumer[crate::wake::PREFIX.len()..].to_owned(),
-            },
+            Some(consumer) if consumer.starts_with(crate::wake::PREFIX) => {
+                let profile = consumer[crate::wake::PREFIX.len()..].to_owned();
+                match session_id {
+                    Some(session_id) => Self::Resume {
+                        profile,
+                        session_id,
+                    },
+                    None => Self::Fresh { profile },
+                }
+            }
             Some(consumer) => Self::Worker { consumer },
             None => Self::Manual,
         }
@@ -138,6 +154,9 @@ impl Registry {
         if version < 6 {
             tx.execute_batch(include_str!("security_v6.sql"))?;
         }
+        if version < 7 {
+            tx.execute_batch(include_str!("resume_v7.sql"))?;
+        }
         tx.commit()?;
         db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         Ok(registry)
@@ -151,8 +170,21 @@ impl Registry {
     }
 
     pub fn listen(&self, request: ListenRequest, origin: &str) -> Result<Created> {
+        self.listen_in_session(request, origin, None)
+    }
+
+    /// The session comes only from trusted per-process startup metadata, never tool input.
+    pub fn listen_in_session(
+        &self,
+        request: ListenRequest,
+        origin: &str,
+        session_id: Option<&str>,
+    ) -> Result<Created> {
+        if session_id.is_some_and(|id| !atomik_worker::valid_session_id(id)) {
+            return Err(Error::Invalid("expected a full canonical session UUID"));
+        }
         request.validate_wake()?;
-        self.register(request, origin, None)
+        self.register(request, origin, None, session_id)
     }
 
     pub fn listen_for(
@@ -166,17 +198,17 @@ impl Registry {
                 "use a fresh listener to bind a wake profile",
             ));
         }
-        self.register(source.into(), origin, Some(consumer))
+        self.register(source.into(), origin, Some(consumer), None)
     }
 
     fn register(
         &self,
-        request: ListenRequest,
+        mut request: ListenRequest,
         origin: &str,
         consumer: Option<&str>,
+        session_id: Option<&str>,
     ) -> Result<Created> {
         let id = crypto::new_id("lsn")?;
-        let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let installed = manifest::resolve(&tx, &request.blueprint)?;
@@ -186,14 +218,22 @@ impl Registry {
             return Err(Error::Invalid("blueprint version has been disabled"));
         }
         let ttl = request.validate_source(installed.as_ref())?;
+        let resume = request.wake == Wake::Resume;
         let fresh = if let (Some(profile), Blueprint::Installed(reference)) =
             (&request.wake_profile, &request.blueprint)
         {
-            Some(crate::wake::binding(&tx, profile, reference)?)
+            Some(crate::wake::binding(&tx, profile, reference, resume)?)
         } else {
             None
         };
         let consumer = fresh.as_deref().or(consumer);
+        let session_id = if resume { session_id } else { None };
+        let wake_fallback =
+            (resume && session_id.is_none()).then_some("no trusted session binding; using fresh");
+        if wake_fallback.is_some() {
+            request.wake = Wake::Fresh;
+        }
+        let spec = serde_json::to_string(&request).map_err(|_| Error::Corrupt)?;
         if let Some(name) = consumer
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM consumers WHERE name=?1)",
@@ -206,20 +246,33 @@ impl Registry {
             ));
         }
         let expires_at = tx.query_row(
-            "INSERT INTO listeners(id,spec,expires_at,max_events,consumer) VALUES (?1,?2,unixepoch()+?3,?4,?5)
+            "INSERT INTO listeners(id,spec,expires_at,max_events,consumer,session_id) VALUES (?1,?2,unixepoch()+?3,?4,?5,?6)
              RETURNING strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch')",
-            params![id, spec, ttl, request.max_events.unwrap_or(1), consumer],
+            params![id, spec, ttl, request.max_events.unwrap_or(1), consumer, session_id],
             |r| r.get(0),
         )?;
         audit(&tx, &id, "listener.created", None)?;
+        if wake_fallback.is_some() {
+            audit(&tx, &id, "wake.fallback_fresh", None)?;
+        }
         tx.commit()?;
         Ok(Created {
             secret: installed.is_none().then(|| self.key.signing_secret(&id)),
             url: format!("{origin}/l/{id}"),
             listener_id: id,
             expires_at,
-            wake: if fresh.is_some() { "fresh" } else { "manual" },
-            delivery: consumer.map(str::to_owned).into(),
+            wake: if session_id.is_some() {
+                "resume"
+            } else if fresh.is_some() {
+                "fresh"
+            } else {
+                "manual"
+            },
+            wake_fallback,
+            delivery: DeliveryTarget::for_listener(
+                consumer.map(str::to_owned),
+                session_id.map(str::to_owned),
+            ),
             setup_hint: request.blueprint.setup_hint(),
         })
     }
@@ -233,7 +286,7 @@ impl Registry {
         let db = self.connect()?;
         let mut stmt = db.prepare(
             "SELECT id,json_extract(spec,'$.blueprint'),status,event_count,max_events,
-             strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners
+             strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer,session_id FROM listeners
              WHERE ?1 OR status='active' ORDER BY rowid DESC LIMIT 101",
         )?;
         let mut items = stmt
@@ -242,7 +295,7 @@ impl Registry {
                     "listener_id": r.get::<_,String>(0)?, "blueprint": r.get::<_,String>(1)?,
                     "status": r.get::<_,String>(2)?, "event_count": r.get::<_,u16>(3)?,
                     "max_events": r.get::<_,u16>(4)?, "expires_at": r.get::<_,String>(5)?,
-                    "delivery": DeliveryTarget::from(r.get::<_,Option<String>>(6)?),
+                    "delivery": DeliveryTarget::for_listener(r.get(6)?, r.get(7)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -255,9 +308,9 @@ impl Registry {
         self.expire()?;
         let mut db = self.connect()?;
         let tx = db.transaction()?;
-        let (spec, status, count, max, expires, consumer): (String, String, u16, u16, String, Option<String>) = tx.query_row(
-            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer FROM listeners WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
+        let (spec, status, count, max, expires, consumer, session_id): (String, String, u16, u16, String, Option<String>, Option<String>) = tx.query_row(
+            "SELECT spec,status,event_count,max_events,strftime('%Y-%m-%dT%H:%M:%SZ',expires_at,'unixepoch'),consumer,session_id FROM listeners WHERE id=?1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?,r.get(6)?)),
         ).optional()?.ok_or(Error::NotFound)?;
         let configuration: Value = stored_json(&spec)?;
         let raw_allowed = matches!(
@@ -287,7 +340,7 @@ impl Registry {
         }
         Ok(
             json!({"listener_id":id, "configuration":configuration, "status":status,
-            "event_count":count, "max_events":max, "expires_at":expires, "events":events,"delivery":DeliveryTarget::from(consumer)}),
+            "event_count":count, "max_events":max, "expires_at":expires, "events":events,"delivery":DeliveryTarget::for_listener(consumer, session_id)}),
         )
     }
 

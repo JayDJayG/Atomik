@@ -300,7 +300,7 @@ impl Dashboard {
                         strftime('%Y-%m-%dT%H:%M:%SZ',l.created_at,'unixepoch'),
                         strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch'),
                         l.event_count,l.max_events,l.consumer,
-                        json_extract(l.spec,'$.params.events'),json_extract(l.spec,'$.filter')
+                        json_extract(l.spec,'$.params.events'),json_extract(l.spec,'$.filter'),l.session_id
                     FROM listeners l
                     WHERE instr(lower(l.id || ' ' || json_extract(l.spec,'$.blueprint') || ' ' || coalesce(l.consumer,'')),lower(?1))>0
                     ORDER BY l.rowid DESC LIMIT ?2 OFFSET ?3",
@@ -319,16 +319,17 @@ impl Dashboard {
                             r.get::<_, Option<String>>(8)?,
                             r.get::<_, Option<String>>(9)?,
                             r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows.into_iter()
-                    .map(|(id, source, status, enabled, created, expires, count, max, consumer, events, filter)| {
+                    .map(|(id, source, status, enabled, created, expires, count, max, consumer, events, filter, session_id)| {
                         let events: Option<Vec<String>> = optional_json(events)?;
                         let filter: Option<BTreeMap<String, Value>> = optional_json(filter)?;
                         Ok(json!({"kind":"listener","listener_id":id,"source":source,"status":status,
                             "source_enabled":enabled,"created_at":created,"expires_at":expires,
-                            "event_count":count,"max_events":max,"delivery":DeliveryTarget::from(consumer),
+                            "event_count":count,"max_events":max,"delivery":DeliveryTarget::for_listener(consumer, session_id),
                             "events":events,"filter":filter}))
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -390,7 +391,7 @@ impl Dashboard {
                 j.status='leased' AND j.lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER),
                 CASE WHEN length(CAST(e.summary AS BLOB))<=16384 THEN e.summary END,
                 coalesce(length(CAST(e.summary AS BLOB))>16384,0),
-                NOT EXISTS(SELECT 1 FROM disabled_blueprints d WHERE d.reference=json_extract(l.spec,'$.blueprint'))
+                NOT EXISTS(SELECT 1 FROM disabled_blueprints d WHERE d.reference=json_extract(l.spec,'$.blueprint')),l.session_id
             FROM events e JOIN jobs j ON j.event_id=e.id JOIN listeners l ON l.id=e.listener_id
             WHERE e.id=?1",
                 [id],
@@ -405,6 +406,7 @@ impl Dashboard {
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, bool>(7)?,
                         r.get::<_, bool>(8)?,
+                        r.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
@@ -442,7 +444,7 @@ impl Dashboard {
             .optional()?;
         Ok(
             json!({"event_id":id,"listener_id":event.0,"source":event.1,"received_at":event.2,
-            "dispatch_status":event.3,"delivery":DeliveryTarget::from(event.4),"lease_expired":event.5,
+            "dispatch_status":event.3,"delivery":DeliveryTarget::for_listener(event.4,event.9),"lease_expired":event.5,
             "untrusted_summary":summary,"summary_omitted":event.7,"source_enabled":event.8,"timeline":timeline,
             "timeline_truncated":timeline_truncated,"related_message":related}),
         )

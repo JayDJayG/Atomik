@@ -18,7 +18,7 @@ pub use registry::{Created, Delivery, DeliveryHeaders, DeliveryTarget, Registry}
 pub use worker::WorkerQueue;
 
 pub const MAX_BODY: usize = 256 * 1024;
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]

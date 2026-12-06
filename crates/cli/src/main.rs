@@ -24,7 +24,11 @@ enum Command {
     /// Run the webhook gateway on loopback.
     Start,
     /// Serve listener management tools over MCP stdio.
-    Mcp,
+    Mcp {
+        /// Trusted launcher metadata, never set in shared/global MCP configuration.
+        #[arg(long)]
+        session_id: Option<String>,
+    },
     /// Open a private, read-only dashboard for an existing registry.
     Dashboard {
         /// Loopback port (0 selects an available port).
@@ -59,7 +63,7 @@ enum Command {
         #[command(subcommand)]
         command: outbox::Command,
     },
-    /// Operator: install, inspect or withdraw a tool-free fresh-run policy.
+    /// Operator: install, inspect or withdraw a tool-free agent-run policy.
     Wake {
         #[command(subcommand)]
         command: WakeCommand,
@@ -179,7 +183,9 @@ async fn main() -> Result<()> {
                 .unwrap_or(8787);
             return gateway::serve(registry, port).await;
         }
-        Command::Mcp => return mcp::serve(registry, public_origin()?).await,
+        Command::Mcp { session_id } => {
+            return mcp::serve(registry, public_origin()?, session_id).await;
+        }
         Command::Ls { all } => registry.list(all)?,
         Command::Show { listener_id } => registry.get(&listener_id)?,
         Command::Logs { listener_id } => registry.logs(&listener_id)?,

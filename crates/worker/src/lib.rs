@@ -11,6 +11,18 @@ pub const RECORD_VERSION: u16 = 1;
 pub const MAX_LEASE_SECONDS: u32 = 300;
 pub const MAX_WAIT_MS: u32 = 30_000;
 
+/// Only a complete canonical UUID can identify a trusted local session.
+pub fn valid_session_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct EventRecord {
     pub schema_version: u16,
@@ -61,6 +73,9 @@ pub enum FieldValue {
 #[derive(Deserialize, Serialize)]
 pub struct Claim {
     pub record: EventRecord,
+    /// Trusted listener binding, never a field projected from the external payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub claim_token: String,
     pub lease_expires_at_ms: i64,
 }
@@ -83,6 +98,11 @@ pub enum WakePermit {
     Fresh {
         profile: String,
         instruction: String,
+    },
+    Resume {
+        profile: String,
+        instruction: String,
+        session_id: String,
     },
 }
 

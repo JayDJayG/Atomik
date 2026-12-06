@@ -100,8 +100,8 @@ impl WorkerQueue {
         let mut db = self.registry.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.require_current(&tx)?;
-        let row: Option<(String, String)> = tx.query_row(
-            "SELECT event_id,record FROM jobs WHERE consumer=?1 AND
+        let row: Option<(String, String, Option<String>)> = tx.query_row(
+            "SELECT event_id,record,(SELECT l.session_id FROM events e JOIN listeners l ON l.id=e.listener_id WHERE e.id=jobs.event_id) FROM jobs WHERE consumer=?1 AND
                 (status='pending' OR (status='leased' AND lease_until_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)))
              AND NOT EXISTS (
                  SELECT 1 FROM events e JOIN listeners l ON l.id=e.listener_id
@@ -109,9 +109,9 @@ impl WorkerQueue {
                  WHERE e.id=jobs.event_id)
              ORDER BY rowid LIMIT 1",
             [&self.consumer],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
-        let Some((id, raw)) = row else {
+        let Some((id, raw, session_id)) = row else {
             return Ok(None);
         };
         let record: EventRecord = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
@@ -127,6 +127,7 @@ impl WorkerQueue {
         tx.commit()?;
         Ok(Some(Claim {
             record,
+            session_id,
             claim_token,
             lease_expires_at_ms,
         }))

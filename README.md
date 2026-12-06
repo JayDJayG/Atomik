@@ -12,7 +12,7 @@ Atomik gives agents and applications an inbox for signed webhooks and an outbox 
 2. The gateway checks the signature, repository, branch, and result. A failed check doesn't count. Atomik records the first success and closes the listener; if none arrives, it expires after two hours.
 3. Later, ask Copilot which commit passed, or run `inbox show <listener_id>`.
 
-That listener is manual: it saves the event without waking Copilot. To [wake an always-on agent](USAGE.md#wake-an-always-on-agent), bind a **new** listener to an operator-approved task and source blueprint. The host can pick up the event after a restart and launch a fresh, tool-free Copilot run. No chat needs to stay open. Resuming a conversation is not supported.
+That listener is manual: it saves the event without waking Copilot. To [wake an always-on agent](USAGE.md#wake-an-always-on-agent), bind a **new** listener to an operator-approved task and source blueprint. The host can pick up the event after a restart and launch a fresh, tool-free Copilot run. No chat needs to stay open. To continue the exact conversation that registered a listener instead, use [trusted session resumption](USAGE.md#resume-the-originating-copilot-conversation); resumed runs also have no tools.
 
 ## Connect services you trust
 

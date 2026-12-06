@@ -30,6 +30,8 @@ impl Journal {
         let mut db = Connection::open(path)?;
         let tx = db.transaction()?;
         let app: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version <= 1, "unsupported agent journal version");
         if app == 0 {
             ensure!(
                 !tx.query_row(
@@ -55,6 +57,11 @@ impl Journal {
                 "not the journal for this wake host"
             );
         }
+        if version == 0 {
+            tx.execute_batch(
+                "ALTER TABLE runs ADD COLUMN session_id TEXT; PRAGMA user_version=1;",
+            )?;
+        }
         tx.commit()?;
         let journal = Self { db, _lock: lock };
         journal.mark_interrupted()?;
@@ -66,19 +73,23 @@ impl Journal {
         Ok(())
     }
 
-    pub fn record(&self, record: &EventRecord) -> Result<()> {
-        self.db.execute("INSERT INTO runs(event_id,listener_id,data,state) VALUES (?1,?2,?3,'pending') ON CONFLICT(event_id) DO NOTHING",
-            params![record.event_id,record.listener_id,serde_json::to_string(&record.data)?])?;
+    pub fn record(&self, record: &EventRecord, session_id: Option<&str>) -> Result<()> {
+        ensure!(
+            session_id.is_none_or(atomik_worker::valid_session_id),
+            "invalid bound session UUID"
+        );
+        self.db.execute("INSERT INTO runs(event_id,listener_id,data,state,session_id) VALUES (?1,?2,?3,'pending',?4) ON CONFLICT(event_id) DO NOTHING",
+            params![record.event_id,record.listener_id,serde_json::to_string(&record.data)?,session_id])?;
         Ok(())
     }
 
-    pub fn next(&self) -> Result<Option<(String, String)>> {
+    pub fn next(&self) -> Result<Option<(String, String, Option<String>)>> {
         Ok(self
             .db
             .query_row(
-                "SELECT event_id,data FROM runs WHERE state='pending' ORDER BY rowid LIMIT 1",
+                "SELECT event_id,data,session_id FROM runs WHERE state='pending' ORDER BY rowid LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
     }
@@ -138,10 +149,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("host.db");
         let journal = Journal::open(&path, &[1; 32])?;
-        journal.record(&event("evt_first", "push"))?;
-        journal.record(&event("evt_next", "issues"))?;
-        journal.record(&event("evt_first", "later-copy"))?;
-        let (id, raw) = journal.next()?.unwrap();
+        journal.record(&event("evt_first", "push"), None)?;
+        journal.record(&event("evt_next", "issues"), None)?;
+        journal.record(&event("evt_first", "later-copy"), None)?;
+        let (id, raw, _) = journal.next()?.unwrap();
         assert_eq!(id, "evt_first");
         assert_eq!(
             serde_json::from_str::<Value>(&raw)?,
@@ -151,7 +162,7 @@ mod tests {
         drop(journal);
 
         let reopened = Journal::open(&path, &[1; 32])?;
-        reopened.record(&event("evt_first", "push"))?;
+        reopened.record(&event("evt_first", "push"), None)?;
         assert_eq!(reopened.next()?.unwrap().0, "evt_next");
         let receipt = show(&path, &id)?;
         assert_eq!(receipt["state"], "succeeded");
@@ -164,9 +175,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("host.db");
         let journal = Journal::open(&path, &[1; 32])?;
-        journal.record(&event("evt_running", "push"))?;
+        journal.record(&event("evt_running", "push"), None)?;
         journal.set("evt_running", "running", None)?;
-        journal.record(&event("evt_pending", "issues"))?;
+        journal.record(&event("evt_pending", "issues"), None)?;
         assert!(Journal::open(&path, &[1; 32]).is_err());
         drop(journal);
         assert!(Journal::open(&path, &[2; 32]).is_err());

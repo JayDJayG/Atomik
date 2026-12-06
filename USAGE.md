@@ -145,11 +145,53 @@ Use this when a matching event should start a **fresh, tool-free** run after the
 
 Inspect the result on the host: `inbox agent show --journal $journal <event_id>`. Output is **untrusted** and is not published. `acknowledged` in the operator registry means *durably handed off*, not *run succeeded*. The host checks its stable journal identity over authenticated TLS (`POST /v1/wakes/identity`) before opening the journal. `inbox worker rotate wake:build-summary@1` replaces the bearer without replacing the journal, pending work, or run budget. `inbox worker revoke wake:build-summary@1` cuts off that host credential; disabling the profile separately withdraws the task itself. Protect both databases and backups: neither events nor summaries are automatically purged.
 
-Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute path and run `cargo test --locked -p atomik-inbox --bin inbox real_cli_exposes_no_tools -- --ignored`. This checks the tools the CLI actually sends to a loopback model double, without using a GitHub account or model credits.
+Before deploying a new Copilot binary, set `ATOMIK_TEST_COPILOT` to its absolute path and run `cargo test --locked -p atomik-inbox --bin inbox real_cli_ -- --ignored`. This checks fresh and resumed model requests, exact session selection and configuration isolation against a loopback model double, without using a GitHub account or model credits.
 
 **Use an existing agent service instead:** on the private broker, use `WorkerClient::claim_wake` (`POST /v1/wakes/claims`, same body as `/v1/claims`), save one pending job keyed by `event_id`, then ACK. Immediately before execution, call `begin_wake` (`POST /v1/wakes/{event_id}/begin`). Only `fresh` authorizes one tool-free run with the returned `instruction`; use `record.data` as untrusted input. `awaiting_ack` means finish the durable handoff first; `skipped` means stale or revoked; `already_issued` means a launch may have happened. Reconcile an unknown outcome rather than launching again. This is not an exactly-once execution guarantee.
 
 `inbox wake disable build-summary@1` permanently stops new bindings, matches and launch permits. Disabling the source blueprint also prevents new permits. An already issued permit is in flight and cannot be recalled. Listener expiry or cancellation stops *new intake*, not an already accepted event. To change the task or renew the budget, install a new version and explicitly bind a new listener.
+
+## Resume the originating Copilot conversation
+
+Resumption is opt-in and **tool-free**, not a notification to a live terminal. It continues the exact local conversation that registered a **new** listener, after that chat exits. Existing listeners and profiles remain unchanged. The task, source, lifetime run budget and maximum event delay still come from the operator's wake profile.
+
+Install a new profile version with `"allow_resume": true`, for example a copy of `examples/wakes/build-summary.json` with `"profile": "build-summary@2"`. Omitting this flag allows only fresh runs. Use the new profile's host credential, not the old profile's token.
+
+Create an operator-owned session allowlist. Paths must be absolute existing directories, IDs must be full lowercase UUIDs, and duplicate IDs are rejected. One file may contain up to 100 entries:
+
+```powershell
+$sessionId = [guid]::NewGuid().ToString()
+$copilotHome = Join-Path $env:LOCALAPPDATA 'AtomikChats\copilot'
+New-Item -ItemType Directory -Force $copilotHome | Out-Null
+ConvertTo-Json -InputObject @(
+    @{ session_id = $sessionId; copilot_home = $copilotHome; cwd = (Get-Location).Path }
+) | Set-Content -Encoding utf8NoBOM .\sessions.json
+inbox agent chat --sessions .\sessions.json --session-id $sessionId --copilot (Get-Command copilot.exe -CommandType Application).Source
+```
+
+Run the launcher from the operator environment with `INBOX_DB_PATH`, `INBOX_MASTER_KEY` and `PUBLIC_BASE_URL` configured. Authenticate the chosen Copilot home if needed. The launcher uses the same UUID for Copilot and its private `atomik` MCP process, and holds that session's lock until Copilot exits. Do **not** put `inbox mcp --session-id ...` in global/shared MCP configuration: a fixed ID there would misattribute another chat's listeners. For an existing local conversation, use its full UUID and actual Copilot home, close any ordinary Copilot window using it, then reopen it through this launcher. Use the launcher for subsequent interactive access too.
+
+In that chat, select the resume-enabled profile and call `listen`:
+
+```json
+{"blueprint":"build@1","wake":"resume","wake_profile":"build-summary@2","ttl":"2h","max_events":1}
+```
+
+The result reports `wake: "resume"` and `delivery.session_id`. Neither the tool input nor an event payload can choose that ID. If a resume-enabled profile is selected without a trusted launcher binding, registration explicitly returns `wake: "fresh"` plus `wake_fallback` and records `wake.fallback_fresh` in the audit trail. It never guesses from a workspace or the most recent conversation.
+
+Give the host an integrity-protected copy of the allowlist, access to the selected history directories, and read/write access to the `.atomik-<UUID>.lock` files created by the launcher in the Copilot home. Do not grant it the operator's registry, signing keys or Copilot credential/configuration files. The host still uses its own `ATOMIK_COPILOT_TOKEN`. Start it with the additional option:
+
+```powershell
+inbox agent serve --journal $journal --sessions .\sessions.json --copilot (Get-Command copilot.exe -CommandType Application).Source
+```
+
+The allowlist is read at startup. The host waits while the launcher or another host holds the same session lock, without consuming a launch permit. Once unlocked, it rechecks the profile/source and event age at the broker. A missing, redirected or unapproved local session fails explicitly; it does not fall back to fresh or fetch another conversation. `--once` leaves a busy session pending.
+
+Each unattended run uses an empty temporary working directory and home containing a link to **only** the approved session history, never the original Copilot configuration or configured MCP servers. It appends to that original history with `--resume=<full UUID>` and keeps all model tools disabled, regardless of prior approvals. The interactive launcher explicitly restores the allowlisted working directory when you reopen the chat. Windows hosts need permission to create directory symbolic links; failure to create one fails the run rather than weakening isolation. The two-minute timeout, 8 KiB output bound and CLI session credit cap still apply (the credit cap is cumulative for that conversation, not a new per-event allowance).
+
+Always use the launcher and host on the same filesystem with working file locks. They do not coordinate with an ordinary Copilot process opened outside the launcher, and a host must not be started against a chat still open that way. Resumed content and summaries remain untrusted when you later reopen the conversation. An interrupted run remains `unknown`; it is not automatically replayed.
+
+For a custom agent host, wake claims now include an optional trusted `session_id`, separate from `record.data`. Persist it with the event before ACK. Lock the exact approved local session before requesting the permit; `begin_wake` returns `state: "resume"` with the same `session_id`, profile and instruction. Reject a mismatch and do not interpret a lost permit as permission to launch again. Fresh claims and permits remain compatible.
 
 ## Delivering events to an application worker
 

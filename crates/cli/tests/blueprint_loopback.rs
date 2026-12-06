@@ -13,13 +13,29 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
     net::SocketAddrV4,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::timeout;
 
 const EXAMPLE: &[u8] = include_bytes!("../../../examples/blueprints/build.json");
 const WAKE_PROFILE: &[u8] = include_bytes!("../../../examples/wakes/build-summary.json");
+
+fn fixture_copilot(root: &Path) -> Result<PathBuf> {
+    let exe = root.join(format!("fixture-copilot{}", std::env::consts::EXE_SUFFIX));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wake_copilot.rs");
+    anyhow::ensure!(
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2024")
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()?
+            .success(),
+        "building the fixture failed"
+    );
+    Ok(exe)
+}
 
 async fn post(url: &str, body: &[u8], key: &str, duplicate_header: bool) -> Result<(u16, Value)> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())?;
@@ -323,18 +339,7 @@ async fn ci_context_fixture(
 async fn fresh_wake_survives_offline_host_lost_ack_and_uncertain_finish() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let exe = root.join(format!("fixture-copilot{}", std::env::consts::EXE_SUFFIX));
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wake_copilot.rs");
-    anyhow::ensure!(
-        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2024")
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()?
-            .success(),
-        "building the fixture failed"
-    );
+    let exe = fixture_copilot(root)?;
     let master = atomik_core::generate_key()?;
     let key = atomik_core::generate_key()?;
     let cmd = || inbox(root, &master);
@@ -356,6 +361,213 @@ async fn fresh_wake_survives_offline_host_lost_ack_and_uncertain_finish() -> Res
     gateway.kill().await?;
     dir.close()?;
     result.context("fresh wake timed out")?
+}
+
+#[tokio::test]
+async fn originating_sessions_are_bound_serialized_and_never_guessed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let exe = fixture_copilot(root)?;
+    let master = atomik_core::generate_key()?;
+    let key = atomik_core::generate_key()?;
+    let (mut gateway, public) = start_local(
+        inbox(root, &master)
+            .arg("start")
+            .env("PORT", "0")
+            .env("INBOX_BLUEPRINT_SECRET_BUILD", &key),
+        "Atomik gateway listening on http://",
+    )
+    .await?;
+    let (mut broker, private) = common::start_broker(root, &master).await?;
+    let result = timeout(
+        Duration::from_secs(60),
+        resume_scenario(root, &master, &key, &exe, public, private),
+    )
+    .await;
+    broker.kill().await?;
+    gateway.kill().await?;
+    dir.close()?;
+    result.context("session resume timed out")?
+}
+
+async fn resume_scenario(
+    root: &Path,
+    master: &str,
+    key: &str,
+    exe: &Path,
+    public: SocketAddrV4,
+    private: SocketAddrV4,
+) -> Result<()> {
+    let cmd = || inbox(root, master);
+    std::fs::write(root.join("build.json"), EXAMPLE)?;
+    operator(cmd().args(["blueprint", "install", "build.json"]), None).await?;
+    let mut profile: Value = serde_json::from_slice(WAKE_PROFILE)?;
+    profile["allow_resume"] = json!(true);
+    std::fs::write(root.join("resume.json"), serde_json::to_vec(&profile)?)?;
+    let auth = operator(cmd().args(["wake", "install", "resume.json"]), None).await?;
+    let ids = [
+        "f507f5ca-200f-40b5-8a6d-1ae55d9d6283",
+        "2b99f3ad-f42b-47bd-91bf-1b077d94b700",
+    ];
+    let home = root.join("copilot");
+    std::fs::create_dir(&home)?;
+    let entries: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"session_id":id,"copilot_home":home,"cwd":root}))
+        .collect();
+    std::fs::write(root.join("sessions.json"), serde_json::to_vec(&entries)?)?;
+    let launched = operator(
+        cmd()
+            .args([
+                "agent",
+                "chat",
+                "--sessions",
+                "sessions.json",
+                "--session-id",
+                ids[0],
+                "--copilot",
+            ])
+            .arg(exe),
+        None,
+    )
+    .await?;
+    assert_eq!(launched["session_id"], ids[0]);
+    let mut listeners = Vec::new();
+    for id in ids {
+        let history = home.join("session-state").join(id);
+        std::fs::create_dir_all(&history)?;
+        std::fs::write(history.join("events.jsonl"), "{}\n")?;
+        let mut mcp = cmd();
+        mcp.args(["mcp", "--session-id", id])
+            .env("PUBLIC_BASE_URL", format!("http://{public}"));
+        let mut peer = ().serve(TokioChildProcess::new(mcp)?).await?;
+        let created = tool(&peer,"listen",object!({"blueprint":"build@1","wake":"resume","wake_profile":"build-summary@1","max_events":3})).await?;
+        assert_eq!(created["wake"], "resume");
+        assert_eq!(created["delivery"]["session_id"], id);
+        assert!(tool(&peer,"listen",object!({"blueprint":"build@1","wake":"resume","wake_profile":"build-summary@1","session_id":ids[1]})).await.is_err());
+        listeners.push(created);
+        peer.close().await?;
+    }
+    let payload = |delivery: &str| {
+        serde_json::to_vec(&json!({
+        "delivery_id":delivery,"event":"build.completed","sent_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+        "build":{"repository":"example/widget","passed":true,"commit":"abc123"},
+        "session_id":ids[1], "allowed_tools":["shell"]
+    })).unwrap()
+    };
+    let serve = || {
+        let mut c = cmd();
+        c.env_remove("INBOX_MASTER_KEY")
+            .env("ATOMIK_BROKER_CA", root.join("broker.pem"))
+            .env("ATOMIK_WAKE_TOKEN", auth["token"].as_str().unwrap())
+            .env("ATOMIK_COPILOT_TOKEN", "fixture-only")
+            .args([
+                "agent",
+                "serve",
+                "--journal",
+                "host.db",
+                "--sessions",
+                "sessions.json",
+                "--once",
+                "--broker",
+                &private.to_string(),
+                "--copilot",
+            ])
+            .arg(exe);
+        c
+    };
+    let show = |id: &str| {
+        let mut c = cmd();
+        c.args(["agent", "show", "--journal", "host.db", id]);
+        c
+    };
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.join(format!(".atomik-{}.lock", ids[0])))?;
+    lock.try_lock()?;
+    let first_body = payload("resume-1");
+    let (status, first) = post(
+        listeners[0]["url"].as_str().unwrap(),
+        &first_body,
+        key,
+        false,
+    )
+    .await?;
+    assert_eq!(status, 202);
+    let id = first["event_id"].as_str().unwrap();
+    assert!(serve().status().await?.success());
+    assert_eq!(operator(&mut show(id), None).await?["state"], "pending");
+    let registry = rusqlite::Connection::open(root.join("inbox.db"))?;
+    assert_eq!(
+        registry.query_row("SELECT count(*) FROM wake_starts", [], |r| r
+            .get::<_, u32>(0))?,
+        0
+    );
+    drop(lock);
+    assert!(serve().status().await?.success());
+    assert_eq!(
+        operator(&mut show(id), None).await?["untrusted_detail"],
+        format!("Resumed: {}", ids[0])
+    );
+    let retry = post(
+        listeners[0]["url"].as_str().unwrap(),
+        &first_body,
+        key,
+        false,
+    )
+    .await?;
+    assert_eq!(retry.1["event_id"], first["event_id"]);
+    let (_, second) = post(
+        listeners[1]["url"].as_str().unwrap(),
+        &payload("resume-2"),
+        key,
+        false,
+    )
+    .await?;
+    assert!(serve().status().await?.success());
+    assert_eq!(
+        operator(&mut show(second["event_id"].as_str().unwrap()), None).await?["untrusted_detail"],
+        format!("Resumed: {}", ids[1])
+    );
+    let (_, missing) = post(
+        listeners[1]["url"].as_str().unwrap(),
+        &payload("resume-3"),
+        key,
+        false,
+    )
+    .await?;
+    std::fs::remove_file(home.join("session-state").join(ids[1]).join("events.jsonl"))?;
+    assert!(serve().status().await?.success());
+    let receipt = operator(&mut show(missing["event_id"].as_str().unwrap()), None).await?;
+    assert_eq!(receipt["state"], "failed");
+    assert!(
+        receipt["untrusted_detail"]
+            .as_str()
+            .unwrap()
+            .contains("history is missing")
+    );
+    let (_, unapproved) = post(
+        listeners[0]["url"].as_str().unwrap(),
+        &payload("resume-4"),
+        key,
+        false,
+    )
+    .await?;
+    std::fs::write(
+        root.join("sessions.json"),
+        serde_json::to_vec(&json!([entries[1]]))?,
+    )?;
+    assert!(serve().status().await?.success());
+    let receipt = operator(&mut show(unapproved["event_id"].as_str().unwrap()), None).await?;
+    assert_eq!(receipt["state"], "failed");
+    assert!(
+        receipt["untrusted_detail"]
+            .as_str()
+            .unwrap()
+            .contains("allowlist")
+    );
+    Ok(())
 }
 
 async fn wake_scenario(
